@@ -10,7 +10,7 @@
 pub mod dtc;
 pub mod service;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use slt_transport::{Connection, EcuAddress, Protocol, TransportError};
@@ -55,6 +55,13 @@ const MAX_PENDING_RESPONSES: u32 = 30;
 
 /// Default per-request timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2000);
+
+/// How long to keep waiting after an ECU answers `responsePending`.
+///
+/// Clearing stored codes on a body module often takes longer than a normal
+/// read. The first response (usually NRC 0x78) still has to arrive within the
+/// normal timeout; the final answer is given this long.
+pub const PENDING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// TesterPresent interval. The ISO 14229 S3 session timeout is 5 s, so 2 s
 /// leaves room for a couple of missed messages before the session lapses.
@@ -152,7 +159,7 @@ pub struct UdsClient {
     /// connection, and reading it should not require taking the lock.
     protocol: Protocol,
     guard: SafetyGuard,
-    keepalive: Option<KeepaliveHandle>,
+    keepalive: StdMutex<Option<KeepaliveHandle>>,
 }
 
 /// Owns the background TesterPresent task and stops it on drop.
@@ -173,7 +180,7 @@ impl UdsClient {
             connection: Arc::new(Mutex::new(connection)),
             protocol,
             guard: SafetyGuard::default(),
-            keepalive: None,
+            keepalive: StdMutex::new(None),
         }
     }
 
@@ -203,7 +210,11 @@ impl UdsClient {
                         return Err(UdsError::TooManyPendingResponses(pending_count));
                     }
                     tracing::trace!(%ecu, pending_count, "ECU asked for more time");
-                    response = connection.receive(ecu).await?;
+                    let previous = connection.request_timeout();
+                    connection.set_request_timeout(PENDING_TIMEOUT.max(previous));
+                    let pending = connection.receive(ecu).await;
+                    connection.set_request_timeout(previous);
+                    response = pending?;
                 }
                 Err(other) => return Err(other),
             }
@@ -224,44 +235,44 @@ impl UdsClient {
         let payload = [sid::TESTER_PRESENT, 0x80];
         self.guard.check(ecu, &payload)?;
         let mut connection = self.connection.lock().await;
-        match connection.request(ecu, &payload).await {
-            Ok(_) => Ok(()),
-            // A timeout is the expected outcome of a suppressed response.
-            Err(TransportError::Timeout(_)) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        // The suppress bit means the ECU will not answer. Waiting for a reply
+        // burns the whole request timeout and makes the next command look like
+        // the module timed out.
+        connection.send(ecu, &payload).await?;
+        Ok(())
     }
 
     /// Starts a background task that keeps `ecu`'s session alive.
     ///
     /// Without this the session lapses after roughly 5 seconds and the ECU drops
     /// every active actuation, so any effect longer than that needs it running.
-    pub fn start_keepalive(&mut self, ecu: EcuAddress) {
+    pub fn start_keepalive(&self, ecu: EcuAddress) {
         self.stop_keepalive();
         let connection = Arc::clone(&self.connection);
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // `interval` fires immediately. Skip that tick so the session
+            // request that just opened the session is not raced.
+            ticker.tick().await;
             loop {
                 ticker.tick().await;
                 let mut conn = connection.lock().await;
                 let payload = [sid::TESTER_PRESENT, 0x80];
-                if let Err(e) = conn.request(ecu, &payload).await {
-                    if !matches!(e, TransportError::Timeout(_)) {
-                        tracing::warn!(error = %e, %ecu, "keepalive failed");
-                    }
+                if let Err(e) = conn.send(ecu, &payload).await {
+                    tracing::warn!(error = %e, %ecu, "keepalive failed");
                 }
             }
         });
-        self.keepalive = Some(KeepaliveHandle { handle });
+        *self.keepalive.lock().expect("keepalive lock") = Some(KeepaliveHandle { handle });
     }
 
-    pub fn stop_keepalive(&mut self) {
-        self.keepalive = None;
+    pub fn stop_keepalive(&self) {
+        self.keepalive.lock().expect("keepalive lock").take();
     }
 
     pub fn keepalive_running(&self) -> bool {
-        self.keepalive.is_some()
+        self.keepalive.lock().expect("keepalive lock").is_some()
     }
 
     /// Reads one data identifier.
@@ -348,26 +359,60 @@ impl UdsClient {
 
     /// Probes whether an ECU answers at all.
     ///
-    /// Uses a read of the active session identifier, which every UDS module
-    /// implements and which changes nothing.
-    pub async fn probe(&self, ecu: EcuAddress) -> bool {
-        match self.read_data_by_identifier(ecu, did::ACTIVE_SESSION).await {
-            Ok(_) => true,
-            // A negative response still proves something is listening.
-            Err(UdsError::NegativeResponse { .. }) => true,
-            Err(_) => false,
+    /// Uses `TesterPresent`, which every UDS module implements and which
+    /// changes nothing. A negative response still counts as present. The error
+    /// is returned so a timeout is not reported as "this module is not fitted".
+    pub async fn probe_detail(&self, ecu: EcuAddress) -> Result<bool> {
+        match self
+            .request(ecu, &[sid::TESTER_PRESENT, 0x00])
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(UdsError::NegativeResponse { .. }) => Ok(true),
+            Err(e) => Err(e),
         }
     }
 
+    /// Probes whether an ECU answers at all.
+    pub async fn probe(&self, ecu: EcuAddress) -> bool {
+        self.probe_detail(ecu).await.unwrap_or(false)
+    }
+
     /// Probes every known lighting-related module for the active protocol.
+    ///
+    /// The gateway is always first. If that probe times out, the socket is not
+    /// carrying diagnostics and probing the rest would only repeat the same
+    /// timeout.
     pub async fn scan_lighting_ecus(&self) -> Vec<EcuScanResult> {
         let targets: &[(EcuAddress, &str)] = match self.protocol {
             Protocol::IsoTp => slt_transport::zn8::LIGHTING_SCAN,
             _ => slt_transport::ecu::LIGHTING_SCAN,
         };
         let mut results = Vec::new();
-        for (address, label) in targets {
-            let present = self.probe(*address).await;
+        let mut link_down: Option<String> = None;
+        for (index, (address, label)) in targets.iter().enumerate() {
+            if let Some(reason) = &link_down {
+                results.push(EcuScanResult {
+                    address: address.0,
+                    address_hex: address.to_string(),
+                    label: (*label).to_string(),
+                    present: false,
+                    serial: None,
+                    note: Some(format!("not checked: {reason}")),
+                });
+                continue;
+            }
+
+            let (present, note) = match self.probe_detail(*address).await {
+                Ok(true) => (true, None),
+                Ok(false) => (false, Some("no response".to_string())),
+                Err(e) => {
+                    if index == 0 && link_is_down(&e) {
+                        link_down = Some(e.to_string());
+                    }
+                    (false, Some(e.to_string()))
+                }
+            };
             let serial = if present {
                 self.read_string(*address, did::ECU_SERIAL).await.ok()
             } else {
@@ -379,7 +424,7 @@ impl UdsClient {
                 label: (*label).to_string(),
                 present,
                 serial,
-                note: (!present).then(|| "no response".to_string()),
+                note,
             });
         }
         results
@@ -420,6 +465,17 @@ impl UdsClient {
             gateway_serial,
         }
     }
+}
+
+/// A timeout or a dropped socket means later probes on this connection will
+/// fail the same way. A negative response means a module answered.
+fn link_is_down(err: &UdsError) -> bool {
+    matches!(
+        err,
+        UdsError::Transport(
+            TransportError::Timeout(_) | TransportError::Closed | TransportError::Io(_)
+        )
+    )
 }
 
 /// Splits a UDS response into a positive body or a typed negative response.

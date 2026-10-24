@@ -115,11 +115,15 @@ function EffectCard({
   effect,
   active,
   minDwellMs,
+  blocked,
+  blockReason,
   onRun,
 }: {
   effect: Effect;
   active: boolean;
   minDwellMs: number;
+  blocked: boolean;
+  blockReason: string | null;
   onRun: (effect: Effect) => void;
 }) {
   const shortest = Math.min(...effect.steps.map((s) => s.duration_ms));
@@ -142,6 +146,8 @@ function EffectCard({
         </div>
         <button
           className={active ? "btn btn-danger" : "btn btn-primary"}
+          disabled={!active && blocked}
+          title={!active ? (blockReason ?? undefined) : undefined}
           onClick={() => onRun(effect)}
         >
           {active ? "Stop" : "Run"}
@@ -168,9 +174,13 @@ export function Effects() {
   const lampVisuals = useStore((s) => s.lampVisuals);
   const engine = useStore((s) => s.engine);
   const engineReady = useStore((s) => s.status?.engineReady ?? false);
+  const connected = useStore((s) => s.status?.connected ?? false);
+  const catalogId = useStore((s) => s.status?.catalogId ?? null);
+  const catalogVerified = useStore((s) => s.status?.catalogVerified ?? false);
   const preflight = useStore((s) => s.preflight);
   const setError = useStore((s) => s.setError);
   const refreshEngine = useStore((s) => s.refreshEngine);
+  const setResearchMode = useStore((s) => s.setResearchMode);
 
   useEffect(() => {
     void loadEffects();
@@ -193,20 +203,55 @@ export function Effects() {
   if (!engineReady) {
     return (
       <p className="text-sm text-[var(--color-ink-400)]">
-        Connect to a vehicle and load a catalog to run effects.
+        {connected
+          ? catalogId
+            ? `Connected with the ${catalogId} catalog, but the effect engine did not start. Disconnect and connect again.`
+            : "The car is connected, but no chassis catalog is loaded, so effects stay off. Disconnect and connect again."
+          : "Connect to a vehicle and load a catalog to run effects."}
       </p>
     );
   }
 
+  const researchMode = engine?.researchMode ?? false;
+  const needsResearch = !catalogVerified && !researchMode;
+  const needsPreflight = preflight?.passed !== true;
+  const blockReason = needsPreflight
+    ? "Run the preflight check on the Safety screen before starting an effect."
+    : needsResearch
+      ? "This catalog is unverified. Turn on research mode to send it."
+      : null;
+
   return (
     <div className="mx-auto grid max-w-6xl gap-4 lg:grid-cols-[1fr_22rem]">
       <div className="space-y-4">
-        {!preflight && (
+        {needsPreflight && (
           <div
             className="card p-3 text-sm"
             style={{ borderColor: "var(--color-amber-glow)" }}
           >
             Run the preflight check on the Safety screen before starting an effect.
+            {preflight && !preflight.passed && preflight.blockers.length > 0
+              ? ` ${preflight.blockers[0]}`
+              : ""}
+          </div>
+        )}
+
+        {!catalogVerified && (
+          <div
+            className="card flex flex-wrap items-center gap-3 p-3 text-sm"
+            style={{ borderColor: "var(--color-amber-glow)" }}
+          >
+            <p className="flex-1 text-[var(--color-ink-300)]">
+              This catalog still has placeholder identifiers, so effects are held
+              back. Research mode sends them anyway. The module will reject an
+              identifier it does not know.
+            </p>
+            <button
+              className={researchMode ? "btn btn-danger" : "btn btn-ghost"}
+              onClick={() => void setResearchMode(!researchMode)}
+            >
+              {researchMode ? "Research mode on" : "Enable research mode"}
+            </button>
           </div>
         )}
 
@@ -217,6 +262,8 @@ export function Effects() {
               effect={effect}
               active={engine?.running === true && engine.effectId === effect.id}
               minDwellMs={engine?.minDwellMs ?? 40}
+              blocked={blockReason != null}
+              blockReason={blockReason}
               onRun={(chosen) => void run(chosen)}
             />
           ))}

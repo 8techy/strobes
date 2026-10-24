@@ -16,14 +16,19 @@ use slt_uds::UdsClient;
 use tokio::sync::Mutex;
 
 /// Timeout for individual diagnostic requests.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(2000);
+///
+/// EDIABAS waits about ten seconds for the gateway acknowledgement on the
+/// first frame, because the diagnostic application is still starting. Five
+/// seconds still expires on a cold car, so the probe button reports a timeout
+/// even though the socket is open.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Everything about the current session.
 #[derive(Default)]
 pub struct Session {
     pub client: Option<Arc<UdsClient>>,
     pub catalog: Option<Arc<Catalog>>,
-    pub engine: Option<Engine>,
+    pub engine: Option<Arc<Engine>>,
     pub protocol: Option<Protocol>,
     pub host: Option<String>,
     /// Simulator, when the user started one from the UI.
@@ -110,7 +115,7 @@ impl Session {
         let actuator = Actuator::new(client, catalog).map_err(|e| e.to_string())?;
         let dwell = Duration::from_millis(actuator.min_dwell_ms());
         let supervisor = SafetySupervisor::new(dwell);
-        self.engine = Some(Engine::spawn(actuator, supervisor));
+        self.engine = Some(Arc::new(Engine::spawn(actuator, supervisor)));
         Ok(())
     }
 
@@ -120,8 +125,8 @@ impl Session {
             .ok_or_else(|| "Not connected to a vehicle.".to_string())
     }
 
-    pub fn require_engine(&self) -> Result<&Engine, String> {
-        self.engine.as_ref().ok_or_else(|| {
+    pub fn require_engine(&self) -> Result<Arc<Engine>, String> {
+        self.engine.clone().ok_or_else(|| {
             "The engine is not running. Connect to a vehicle and load a catalog first.".to_string()
         })
     }
@@ -146,10 +151,7 @@ pub async fn connect(
 }
 
 /// Reads short-circuit counters, returning an empty map when unsupported.
-pub async fn read_counters(session: &Session) -> HashMap<u8, u8> {
-    let (Some(client), Some(catalog)) = (&session.client, &session.catalog) else {
-        return HashMap::new();
-    };
+pub async fn read_counters(client: &Arc<UdsClient>, catalog: &Arc<Catalog>) -> HashMap<u8, u8> {
     match Actuator::new(Arc::clone(client), Arc::clone(catalog)) {
         Ok(actuator) => actuator.read_short_circuit_counters().await,
         Err(_) => HashMap::new(),

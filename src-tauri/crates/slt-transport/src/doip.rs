@@ -16,10 +16,18 @@ use crate::error::{DoIpNackCode, Result, RoutingActivationDenial, TransportError
 
 /// Standard DoIP port, used for both TCP and UDP.
 pub const PORT: u16 = 13400;
-/// Conventional tester logical address.
-pub const TESTER_ADDRESS: u16 = 0x0E80;
+/// BMW ENET tester logical address.
+///
+/// ISO 13400's generic tester address is 0x0E80. BMW gateways register
+/// diagnostic testers at 0x0EF3 (the address EDIABAS uses). Routing activation
+/// with 0x0E80 can still be accepted, after which diagnostic messages are
+/// silently dropped and every request times out.
+pub const TESTER_ADDRESS: u16 = 0x0EF3;
 
-const PROTOCOL_VERSION: u8 = 0x02;
+/// ISO 13400-2:2019. Current BMW gateways speak this version. A 0x02 header is
+/// a common reason for the gateway to accept the TCP socket and then never
+/// answer a diagnostic request.
+const PROTOCOL_VERSION: u8 = 0x03;
 const MAX_PAYLOAD_LEN: usize = 64 * 1024;
 /// Routing activation type 0 (default). Type 1 is regulatory diagnostics.
 const ACTIVATION_TYPE_DEFAULT: u8 = 0x00;
@@ -98,12 +106,15 @@ impl Message {
     }
 
     /// Builds a routing activation request.
+    ///
+    /// BMW's gateway expects the 11-byte form: source address, activation type,
+    /// four ISO reserved bytes, and four OEM reserved bytes. The 7-byte form is
+    /// legal ISO 13400 and is not what these cars answer.
     pub fn routing_activation(source: u16) -> Self {
-        let mut payload = Vec::with_capacity(7);
+        let mut payload = Vec::with_capacity(11);
         payload.extend_from_slice(&source.to_be_bytes());
         payload.push(ACTIVATION_TYPE_DEFAULT);
-        // 4 reserved bytes, ISO 13400 requires them to be zero.
-        payload.extend_from_slice(&[0x00; 4]);
+        payload.extend_from_slice(&[0x00; 8]);
         Self::new(PayloadType::RoutingActivationRequest, payload)
     }
 
@@ -224,6 +235,14 @@ impl DoIpConnection {
         Ok(conn)
     }
 
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub fn tester_address(&self) -> u16 {
         self.tester
     }
@@ -305,14 +324,24 @@ impl DoIpConnection {
                     continue;
                 }
                 PayloadType::DiagnosticMessage => {
-                    let (source, _target, uds) = message.as_diagnostic()?;
-                    if source != target {
+                    let (source, destination, uds) = message.as_diagnostic()?;
+                    // A message aimed at this tester is the reply. Dropping it
+                    // because the source is not the exact logical address we
+                    // requested makes every probe wait out the timeout.
+                    if source != target && destination != self.tester {
                         tracing::warn!(
                             expected = format!("0x{target:04X}"),
                             actual = format!("0x{source:04X}"),
                             "discarding response from unexpected ECU"
                         );
                         continue;
+                    }
+                    if source != target {
+                        tracing::warn!(
+                            expected = format!("0x{target:04X}"),
+                            actual = format!("0x{source:04X}"),
+                            "accepting diagnostic response addressed to this tester"
+                        );
                     }
                     return Ok(uds.to_vec());
                 }
@@ -347,11 +376,11 @@ mod tests {
 
     #[test]
     fn diagnostic_message_round_trips() {
-        let message = Message::diagnostic(0x0E80, 0x0040, &[0x22, 0xF1, 0x90]);
+        let message = Message::diagnostic(TESTER_ADDRESS, 0x0040, &[0x22, 0xF1, 0x90]);
         let bytes = message.encode();
 
-        assert_eq!(bytes[0], 0x02);
-        assert_eq!(bytes[1], 0xFD);
+        assert_eq!(bytes[0], PROTOCOL_VERSION);
+        assert_eq!(bytes[1], !PROTOCOL_VERSION);
         assert_eq!(&bytes[2..4], &[0x80, 0x01]);
         // payload = 4 address bytes + 3 UDS bytes
         assert_eq!(&bytes[4..8], &[0x00, 0x00, 0x00, 0x07]);
@@ -360,7 +389,7 @@ mod tests {
         let (decoded, consumed) = decode_message(&bytes).unwrap().unwrap();
         assert_eq!(consumed, bytes.len());
         let (source, target, uds) = decoded.as_diagnostic().unwrap();
-        assert_eq!(source, 0x0E80);
+        assert_eq!(source, TESTER_ADDRESS);
         assert_eq!(target, 0x0040);
         assert_eq!(uds, &[0x22, 0xF1, 0x90]);
     }
@@ -376,17 +405,17 @@ mod tests {
     }
 
     #[test]
-    fn routing_activation_request_is_seven_bytes() {
-        let message = Message::routing_activation(0x0E80);
-        assert_eq!(message.payload.len(), 7);
-        assert_eq!(&message.payload[0..2], &[0x0E, 0x80]);
+    fn routing_activation_request_is_the_bmw_eleven_byte_form() {
+        let message = Message::routing_activation(TESTER_ADDRESS);
+        assert_eq!(message.payload.len(), 11);
+        assert_eq!(&message.payload[0..2], &TESTER_ADDRESS.to_be_bytes());
         assert_eq!(message.payload[2], 0x00);
-        assert_eq!(&message.payload[3..7], &[0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(&message.payload[3..11], &[0x00; 8]);
     }
 
     #[test]
     fn partial_message_requests_more_data() {
-        let bytes = Message::diagnostic(0x0E80, 0x0040, &[0x3E, 0x80]).encode();
+        let bytes = Message::diagnostic(TESTER_ADDRESS, 0x0040, &[0x3E, 0x80]).encode();
         for split in 0..bytes.len() {
             assert!(decode_message(&bytes[..split]).unwrap().is_none());
         }
@@ -396,7 +425,7 @@ mod tests {
     #[test]
     fn coalesced_messages_decode_one_at_a_time() {
         let mut stream = Message::new(PayloadType::DiagnosticMessageAck, vec![0, 0, 0, 0, 0]).encode();
-        stream.extend(Message::diagnostic(0x0040, 0x0E80, &[0x62, 0xF1, 0x90]).encode());
+        stream.extend(Message::diagnostic(0x0040, TESTER_ADDRESS, &[0x62, 0xF1, 0x90]).encode());
 
         let (first, consumed) = decode_message(&stream).unwrap().unwrap();
         assert_eq!(first.payload_type, PayloadType::DiagnosticMessageAck);

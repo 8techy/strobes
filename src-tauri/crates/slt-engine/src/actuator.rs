@@ -46,6 +46,8 @@ pub struct Actuator {
     /// Whether the action carries a level parameter. Some modules only support
     /// on/off, in which case the catalog omits it.
     supports_level: bool,
+    /// Extended session is open and TesterPresent is running.
+    session_open: bool,
 }
 
 impl Actuator {
@@ -63,6 +65,7 @@ impl Actuator {
             action_id: action.id.clone(),
             address,
             supports_level,
+            session_open: false,
         })
     }
 
@@ -92,6 +95,25 @@ impl Actuator {
         };
         self.client.start_session(self.address, session).await?;
         Ok(())
+    }
+
+    /// Opens the catalog session once and keeps it from lapsing.
+    ///
+    /// Lamp control is rejected in the default session. Without TesterPresent
+    /// the module also drops that session after about five seconds.
+    pub async fn ensure_session(&mut self) -> Result<()> {
+        if self.session_open {
+            return Ok(());
+        }
+        self.begin_session().await?;
+        self.client.start_keepalive(self.address);
+        self.session_open = true;
+        Ok(())
+    }
+
+    pub fn stop_keepalive(&mut self) {
+        self.client.stop_keepalive();
+        self.session_open = false;
     }
 
     /// Commands one lamp to a brightness.

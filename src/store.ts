@@ -58,6 +58,7 @@ interface StrobeState {
   loadLamps: () => Promise<void>;
   loadEffects: () => Promise<void>;
   refreshEngine: () => Promise<void>;
+  setResearchMode: (enabled: boolean) => Promise<void>;
   applyLampVisual: (lamp: number, level: number) => void;
   clearLampVisuals: () => void;
 }
@@ -179,6 +180,13 @@ export const useStore = create<StrobeState>((set, get) => ({
       async () => set({ engine: await api.engineStatus() }),
       (error) => set({ error }),
     );
+  },
+
+  setResearchMode: async (enabled) => {
+    await guarded(async () => {
+      await api.setResearchMode(enabled);
+      set({ engine: await api.engineStatus() });
+    }, (error) => set({ error }));
   },
 
   applyLampVisual: (lamp, level) =>

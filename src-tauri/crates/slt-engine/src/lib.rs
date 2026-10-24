@@ -423,6 +423,11 @@ impl Runner {
             let _ = self.release_all().await;
         }
 
+        // Lamp control is rejected in the default session. Open the one the
+        // catalog asks for, then keep it alive or the module drops every output
+        // after about five seconds.
+        self.actuator.ensure_session().await?;
+
         let effect_id = effect.id.clone();
         self.playback = Some(Playback::new(effect));
         self.emit(EngineEvent::Started {
@@ -431,7 +436,10 @@ impl Runner {
 
         // Apply step zero immediately: waiting for the first deadline would show
         // a blank frame for the length of the step.
-        self.apply_current_step().await?;
+        if let Err(e) = self.apply_current_step().await {
+            let _ = self.stop("could not apply the first step").await;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -504,6 +512,7 @@ impl Runner {
         self.pending_beat = false;
 
         let result = self.release_all().await;
+        self.actuator.stop_keepalive();
         self.emit(EngineEvent::Stopped {
             effect_id,
             reason: reason.to_string(),
@@ -521,6 +530,7 @@ impl Runner {
         self.playback = None;
         self.pending_beat = false;
         let result = self.actuator.release_all().await;
+        self.actuator.stop_keepalive();
         self.supervisor.record_release_all();
         self.emit(EngineEvent::Released { lamps: Vec::new() });
         result.map_err(Into::into)
@@ -538,6 +548,7 @@ impl Runner {
             )));
         }
         self.supervisor.check_dwell(lamp)?;
+        self.actuator.ensure_session().await?;
         self.actuator.set_lamp(lamp, level).await?;
         self.supervisor.record_change(lamp, level);
         Ok(())

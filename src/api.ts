@@ -92,6 +92,9 @@ export const submitBeat = (bpm: number) => call<void>("submit_beat", { bpm });
 
 export const setBeatSync = (enabled: boolean) => call<void>("set_beat_sync", { enabled });
 
+export const setResearchMode = (enabled: boolean) =>
+  call<void>("set_research_mode", { enabled });
+
 // -- Simulator -------------------------------------------------------------
 
 export const startSimulator = (protocol: Protocol) =>

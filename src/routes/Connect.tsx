@@ -25,8 +25,9 @@ function catalogForProtocol(
   protocol: Protocol,
 ) {
   const real = catalogs.filter((c) => c.chassisId !== "SIM");
+  const needle = protocol === "isotp" ? "iso-tp" : protocol;
   return (
-    real.find((c) => c.transport.toLowerCase() === protocol) ?? real[0] ?? null
+    real.find((c) => c.transport.toLowerCase() === needle) ?? null
   );
 }
 

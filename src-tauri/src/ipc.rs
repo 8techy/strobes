@@ -89,6 +89,20 @@ pub async fn connect_vehicle(
     port: Option<u16>,
 ) -> Result<VehicleInfo, String> {
     let client = state::connect(protocol, &host, port).await?;
+
+    // TCP (or loopback) opening is not the same as the gateway answering.
+    // Without this check the UI shows "connected" while every probe, code
+    // clear and effect waits out the request timeout.
+    let probe_ecu = match protocol {
+        Protocol::IsoTp => slt_transport::zn8::BCM_REQUEST,
+        _ => slt_transport::ecu::FEM_GW,
+    };
+    if let Err(e) = client.probe_detail(probe_ecu).await {
+        return Err(format!(
+            "The connection opened, but {probe_ecu} did not answer ({e}). Turn the ignition on and close any other diagnostic tool."
+        ));
+    }
+
     let info = client.read_vehicle_info().await;
 
     let mut session = state.session.lock().await;
@@ -174,16 +188,29 @@ pub async fn clear_dtcs(state: State<'_, AppState>, ecu: Option<u16>) -> Result<
         session.require_client()?
     };
     let address = EcuAddress::new(ecu.unwrap_or(slt_transport::ecu::FEM_BODY.0));
-    client.clear_dtcs(address).await.map_err(|e| e.to_string())
+    client
+        .start_session(address, UdsSession::Extended)
+        .await
+        .map_err(|e| format!("{address} did not open a diagnostic session: {e}"))?;
+    client
+        .clear_dtcs(address)
+        .await
+        .map_err(|e| format!("{address} did not clear fault codes: {e}"))
 }
 
 #[tauri::command]
 pub async fn read_short_circuit_counters(
     state: State<'_, AppState>,
 ) -> Result<HashMap<String, u8>, String> {
-    let session = state.session.lock().await;
-    session.require_client()?;
-    let counters = state::read_counters(&session).await;
+    let (client, catalog) = {
+        let session = state.session.lock().await;
+        session.require_client()?;
+        (session.client.clone(), session.catalog.clone())
+    };
+    let counters = match (client, catalog) {
+        (Some(client), Some(catalog)) => state::read_counters(&client, &catalog).await,
+        _ => HashMap::new(),
+    };
     // Keys are stringified because JSON object keys must be strings, and hex is
     // what the user sees everywhere else.
     Ok(counters
@@ -195,24 +222,40 @@ pub async fn read_short_circuit_counters(
 /// Runs the preflight safety check and hands the result to the engine.
 #[tauri::command]
 pub async fn run_safety_preflight(state: State<'_, AppState>) -> Result<Preflight, String> {
-    let session = state.session.lock().await;
-    let client = session.require_client()?;
-    let catalog_verified = session
-        .catalog
-        .as_ref()
-        .is_some_and(|c| c.fully_verified());
+    let (client, catalog, catalog_verified, engine) = {
+        let session = state.session.lock().await;
+        let client = session.require_client()?;
+        let catalog_verified = session
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.fully_verified());
+        (
+            client,
+            session.catalog.clone(),
+            catalog_verified,
+            session.engine.clone(),
+        )
+    };
 
     let dtcs = client
         .read_dtcs(slt_transport::ecu::FEM_BODY, STATUS_MASK_ALL)
         .await
-        .unwrap_or_default();
-    let counters = state::read_counters(&session).await;
+        .map_err(|e| {
+            format!(
+                "{} did not report fault codes: {e}",
+                slt_transport::ecu::FEM_BODY
+            )
+        })?;
+    let counters = match catalog {
+        Some(catalog) => state::read_counters(&client, &catalog).await,
+        None => HashMap::new(),
+    };
 
     // Evaluated on a throwaway supervisor, then handed to the engine's own.
     let mut supervisor = slt_engine::SafetySupervisor::new(Duration::from_millis(40));
     let preflight = supervisor.evaluate_preflight(dtcs, counters, catalog_verified);
 
-    if let Some(engine) = &session.engine {
+    if let Some(engine) = engine {
         engine
             .set_preflight(preflight.clone())
             .await
@@ -307,9 +350,11 @@ pub async fn set_lamp(
     lamp: u8,
     level: u8,
 ) -> Result<(), String> {
-    let session = state.session.lock().await;
-    session
-        .require_engine()?
+    let engine = {
+        let session = state.session.lock().await;
+        session.require_engine()?
+    };
+    engine
         .set_lamp(lamp, level)
         .await
         .map_err(|e| e.to_string())
@@ -317,23 +362,21 @@ pub async fn set_lamp(
 
 #[tauri::command]
 pub async fn release_all(state: State<'_, AppState>) -> Result<(), String> {
-    let session = state.session.lock().await;
-    session
-        .require_engine()?
-        .release_all()
-        .await
-        .map_err(|e| e.to_string())
+    let engine = {
+        let session = state.session.lock().await;
+        session.require_engine()?
+    };
+    engine.release_all().await.map_err(|e| e.to_string())
 }
 
 /// The user-facing emergency stop.
 #[tauri::command]
 pub async fn panic_stop(state: State<'_, AppState>) -> Result<(), String> {
-    let session = state.session.lock().await;
-    session
-        .require_engine()?
-        .panic_stop()
-        .await
-        .map_err(|e| e.to_string())
+    let engine = {
+        let session = state.session.lock().await;
+        session.require_engine()?
+    };
+    engine.panic_stop().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -342,8 +385,10 @@ pub async fn start_effect(
     state: State<'_, AppState>,
     effect: Effect,
 ) -> Result<(), String> {
-    let session = state.session.lock().await;
-    let engine = session.require_engine()?;
+    let engine = {
+        let session = state.session.lock().await;
+        session.require_engine()?
+    };
 
     // Bridge engine events onto the Tauri event bus for this run.
     let mut events = engine.subscribe();
@@ -361,18 +406,20 @@ pub async fn start_effect(
 
 #[tauri::command]
 pub async fn stop_effect(state: State<'_, AppState>) -> Result<(), String> {
-    let session = state.session.lock().await;
-    session
-        .require_engine()?
-        .stop()
-        .await
-        .map_err(|e| e.to_string())
+    let engine = {
+        let session = state.session.lock().await;
+        session.require_engine()?
+    };
+    engine.stop().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn engine_status(state: State<'_, AppState>) -> Result<EngineStatus, String> {
-    let session = state.session.lock().await;
-    match session.engine.as_ref() {
+    let engine = {
+        let session = state.session.lock().await;
+        session.engine.clone()
+    };
+    match engine {
         Some(engine) => engine.status().await.map_err(|e| e.to_string()),
         None => Ok(EngineStatus::default()),
     }
@@ -380,10 +427,13 @@ pub async fn engine_status(state: State<'_, AppState>) -> Result<EngineStatus, S
 
 #[tauri::command]
 pub async fn submit_beat(state: State<'_, AppState>, bpm: f32) -> Result<(), String> {
-    let session = state.session.lock().await;
+    let engine = {
+        let session = state.session.lock().await;
+        session.engine.clone()
+    };
     // Beats arrive continuously from the audio analyser, so a missing engine is
     // an expected transient rather than an error worth reporting.
-    if let Some(engine) = session.engine.as_ref() {
+    if let Some(engine) = engine {
         engine.submit_beat(bpm).await.map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -391,10 +441,25 @@ pub async fn submit_beat(state: State<'_, AppState>, bpm: f32) -> Result<(), Str
 
 #[tauri::command]
 pub async fn set_beat_sync(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
-    let session = state.session.lock().await;
-    session
-        .require_engine()?
+    let engine = {
+        let session = state.session.lock().await;
+        session.require_engine()?
+    };
+    engine
         .set_beat_sync(enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Lets the effects screen send a catalog whose identifiers are still placeholders.
+#[tauri::command]
+pub async fn set_research_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let engine = {
+        let session = state.session.lock().await;
+        session.require_engine()?
+    };
+    engine
+        .set_research_mode(enabled)
         .await
         .map_err(|e| e.to_string())
 }

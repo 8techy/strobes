@@ -310,6 +310,27 @@ impl IsoTpConnection {
         Ok(Self::new(CanEndpoint::Loopback(bus), timeout))
     }
 
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Sends a single-frame payload and does not wait for a response.
+    pub async fn send(&mut self, target: u16, payload: &[u8]) -> Result<()> {
+        let frames = isotp::encode_payload(payload)?;
+        if frames.len() != 1 {
+            return Err(TransportError::IsoTpNotImplemented(
+                "only single-frame payloads can be sent without waiting for a reply",
+            ));
+        }
+        self.endpoint
+            .send(CanFrame::new(target, frames[0].to_vec()))
+            .await
+    }
+
     pub async fn request(&mut self, target: u16, payload: &[u8]) -> Result<Vec<u8>> {
         let response_id = default_response_id(target);
         let frames = isotp::encode_payload(payload)?;

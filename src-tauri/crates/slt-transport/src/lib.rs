@@ -159,6 +159,19 @@ impl Connection {
         }
     }
 
+    /// Sends a UDS payload and does not wait for a reply.
+    ///
+    /// Used for `TesterPresent` with the suppress-positive-response bit. Waiting
+    /// on that request holds the socket until the timeout, which blocks every
+    /// other command.
+    pub async fn send(&mut self, target: EcuAddress, payload: &[u8]) -> Result<()> {
+        match self {
+            Self::Hsfz(c) => c.send(target.as_hsfz(), payload).await,
+            Self::DoIp(c) => c.send(target.as_doip(), payload).await,
+            Self::IsoTp(c) => c.send(target.0, payload).await,
+        }
+    }
+
     /// Sends a UDS request to `target` and returns the raw UDS response.
     ///
     /// Protocol acknowledgements and keepalive probes are handled internally,
@@ -168,6 +181,22 @@ impl Connection {
             Self::Hsfz(c) => c.request(target.as_hsfz(), payload).await,
             Self::DoIp(c) => c.request(target.as_doip(), payload).await,
             Self::IsoTp(c) => c.request(target.0, payload).await,
+        }
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        match self {
+            Self::Hsfz(c) => c.timeout(),
+            Self::DoIp(c) => c.timeout(),
+            Self::IsoTp(c) => c.timeout(),
+        }
+    }
+
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        match self {
+            Self::Hsfz(c) => c.set_timeout(timeout),
+            Self::DoIp(c) => c.set_timeout(timeout),
+            Self::IsoTp(c) => c.set_timeout(timeout),
         }
     }
 

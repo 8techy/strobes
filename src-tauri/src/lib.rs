@@ -45,6 +45,7 @@ pub fn run() {
             ipc::engine_status,
             ipc::submit_beat,
             ipc::set_beat_sync,
+            ipc::set_research_mode,
             ipc::start_simulator,
             ipc::stop_simulator,
             ipc::simulator_status,

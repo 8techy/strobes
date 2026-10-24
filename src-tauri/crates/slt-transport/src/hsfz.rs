@@ -40,7 +40,10 @@ pub enum ControlWord {
     VehicleIdent = 0x11,
     /// Keepalive probe.
     AliveCheck = 0x12,
-    /// Status data inquiry.
+    /// Alive-check reply. BMW gateways send 0x12 and drop the tester unless
+    /// the answer comes back as 0x13 with a 0x00 prefix and the tester address.
+    /// A reply that echoes 0x12 is ignored, and every later diagnostic request
+    /// then waits until it times out.
     StatusInquiry = 0x13,
     IncorrectTesterAddress = 0x40,
     IncorrectControlWord = 0x41,
@@ -268,21 +271,31 @@ impl HsfzConnection {
                 // The gateway echoes an ack before the ECU's real answer.
                 ControlWord::Acknowledge => continue,
                 ControlWord::AliveCheck => {
-                    self.send_alive_response(target).await?;
+                    self.send_alive_response().await?;
                     continue;
                 }
                 ControlWord::Diagnostic => {
                     // On the response the addresses are swapped: the ECU is now
-                    // the source. A mismatch means we picked up traffic for a
-                    // different request.
-                    if let Some((src, _dst)) = frame.addresses {
-                        if src != target {
+                    // the source and we are the destination. A frame addressed
+                    // to this tester is the reply, even when the source byte is
+                    // not the ECU we asked. Discarding that frame and waiting
+                    // for an exact source match is how a live gateway turns into
+                    // a probe timeout.
+                    if let Some((src, dst)) = frame.addresses {
+                        if src != target && dst != self.tester {
                             tracing::warn!(
                                 expected = format!("0x{target:02X}"),
                                 actual = format!("0x{src:02X}"),
                                 "discarding response from unexpected ECU"
                             );
                             continue;
+                        }
+                        if src != target {
+                            tracing::warn!(
+                                expected = format!("0x{target:02X}"),
+                                actual = format!("0x{src:02X}"),
+                                "accepting diagnostic response addressed to this tester"
+                            );
                         }
                     }
                     return Ok(frame.payload);
@@ -295,15 +308,32 @@ impl HsfzConnection {
         }
     }
 
-    async fn send_alive_response(&mut self, _target: u8) -> Result<()> {
-        let frame = Frame {
-            control: ControlWord::AliveCheck,
-            addresses: Some((self.tester, 0x00)),
-            payload: Vec::new(),
-        };
+    /// Answers a gateway alive check the way BMW ENET expects.
+    ///
+    /// The reply is control word 0x13, then `0x00` and the tester address.
+    /// Echoing the 0x12 request, or swapping those two bytes, makes the gateway
+    /// stop forwarding diagnostic traffic.
+    fn alive_response(tester: u8) -> Frame {
+        Frame {
+            control: ControlWord::StatusInquiry,
+            addresses: None,
+            payload: vec![0x00, tester],
+        }
+    }
+
+    async fn send_alive_response(&mut self) -> Result<()> {
+        let frame = Self::alive_response(self.tester);
         self.stream.write_all(&frame.encode()).await?;
         self.stream.flush().await?;
         Ok(())
+    }
+
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// Reads one complete frame, buffering partial reads.
@@ -392,6 +422,57 @@ mod tests {
         let (decoded, _) = decode_frame(&bytes).unwrap().unwrap();
         assert_eq!(decoded.control, ControlWord::AliveCheck);
         assert_eq!(decoded.addresses, None);
+    }
+
+    #[tokio::test]
+    async fn alive_check_during_a_request_is_answered_before_the_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 64];
+            let n = stream.read(&mut request).await.unwrap();
+            assert!(n >= 6, "expected a diagnostic request");
+
+            // Gateway asks "are you still there?" before it will forward anything.
+            stream
+                .write_all(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x12])
+                .await
+                .unwrap();
+
+            let mut reply = [0u8; 8];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(
+                reply,
+                [0x00, 0x00, 0x00, 0x02, 0x00, 0x13, 0x00, TESTER_ADDRESS]
+            );
+
+            let response = Frame::diagnostic(0x10, TESTER_ADDRESS, vec![0x7E, 0x00]);
+            stream.write_all(&response.encode()).await.unwrap();
+        });
+
+        let mut connection = HsfzConnection::connect(
+            "127.0.0.1".parse().unwrap(),
+            port,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let payload = connection.request(0x10, &[0x3E, 0x00]).await.unwrap();
+        assert_eq!(payload, vec![0x7E, 0x00]);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn alive_check_reply_matches_bmw_enet() {
+        let bytes = HsfzConnection::alive_response(TESTER_ADDRESS).encode();
+        assert_eq!(
+            bytes,
+            [0x00, 0x00, 0x00, 0x02, 0x00, 0x13, 0x00, TESTER_ADDRESS]
+        );
     }
 
     #[test]
