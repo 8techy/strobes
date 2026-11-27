@@ -1,22 +1,20 @@
-# TEMPLATE — BMW F-series (F20-F87), HSFZ over ENET.
+# BMW F-series (F20-F87), HSFZ over ENET.
 #
-# Every identifier below is a PLACEHOLDER. This file will not make any light
-# turn on until you replace them with values read from your own vehicle, which is
-# why every action is marked verified = false. Strobes refuses to transmit
-# unverified actions unless research mode is explicitly enabled.
+# Wire formats follow the MIT-licensed svietlik PROTOCOL.md. The transport
+# allowlist (slt-transport/src/policy.rs) is what actually decides what can be
+# sent; this file only describes how lamps map onto those requests, and cannot
+# widen what is allowed.
 #
-# To fill this in, see docs/protocol-research.md section 6. The short version:
+#   Front outputs (FEM):   2F 45 01 03 <out> <00|01>, release 2F 45 01 00 <out>
+#   Rear outputs (REM):    2E 45 01 <out> <00|01>, decorative lamps only
+#   Lamp functions (FEM):  2E D5 42 00 <fn> <ticks>, switched off by the FEM
+#                          when the time runs out
 #
-#   1. Open FEM_20.PRG in Tool32 and show the SG_Funktionen table via the
-#      Tabellen-Info window. This needs no connection to the car.
-#   2. Find the rows whose INFO mentions lighting and whose SERVICE is 2F or 31.
-#   3. Copy the ID column value into `identifier` below.
-#   4. Copy the ARG_TABELLE parameter definitions into the [[action.param]]
-#      blocks, preserving DATENTYP, L/H, MUL, DIV and ADD.
-#   5. Set verified = true only once you have confirmed it on your own car.
+# Brake, turn, reverse and hazard lamps are reached only through lamp
+# functions, so nothing that signals to other drivers is ever left held.
 #
-# The lamp numbering itself is already correct and needs no research: it comes
-# from the published LAMPNRTEXTE table.
+# No RoutineControl action may appear here: catalogs that contain one are
+# rejected at load time.
 
 schema_version = 1
 
@@ -24,12 +22,12 @@ schema_version = 1
 id = "F3x"
 name = "BMW F-series (F20-F87)"
 transport = "hsfz"
-notes = "TEMPLATE: identifiers are placeholders. Fill them in from FEM_20.PRG before use."
+notes = "FEM outputs and lamp functions, plus decorative REM outputs. Parked use only."
 
 [[ecu]]
 name = "FEM_BODY"
 address = 0x40
-info = "Front Electronics Module / Body Domain Controller. Owns exterior lighting."
+info = "Front Electronics Module. Front outputs (DID 4501) and lamp functions (DID D542)."
 
 [[ecu]]
 name = "FEM_GW"
@@ -39,33 +37,34 @@ info = "Gateway. Present on every car, useful as a connectivity probe."
 [[ecu]]
 name = "REM"
 address = 0x72
-info = "Rear Electronics Module. Owns rear lighting on F-series."
+info = "Rear Electronics Module. Decorative rear outputs (DID 4501, write)."
 
-[[ecu]]
-name = "TMS_L"
-address = 0x41
-info = "LED headlight secondary module, left"
-
-[[ecu]]
-name = "TMS_R"
-address = 0x42
-info = "LED headlight secondary module, right"
-
-# --- Lamp control -----------------------------------------------------------
-# Expected shape once filled in: 2F <identifier> 03 <lamp> <level>
+# --- Front outputs -----------------------------------------------------------
 [[action]]
 id = "lamp.set"
 ecu = "FEM_BODY"
 service = 0x2F
-identifier = 0x0000 # PLACEHOLDER
+identifier = 0x4501
 session = 0x03
 control_actuate = 0x03 # STA
 control_release = 0x00 # RCTECU
-# 40 ms is conservative. The LIN bus to the TMS/LHM modules updates on the order
-# of tens of milliseconds, and faster switching risks tripping lamp monitoring.
 min_dwell_ms = 40
-verified = false
-info = "PLACEHOLDER. Replace identifier with the lighting control DID from SG_Funktionen."
+verified = true
+info = "STEUERN_LEUCHTENAUSGANG_DIGITAL. On/off only."
+lamps = [
+  "AL_L", "AL_R",
+  "TFL_L", "TFL_R",
+  "SML_L", "SML_R",
+  "FL_L", "FL_R",
+  "POL_L", "POL_R",
+  "NSW_L", "NSW_R",
+  "BIX_L", "BIX_R",
+  "LCI_0", "LCI_1", "LCI_2", "LCI_3", "LCI_4", "LCI_5", "LCI_6", "LCI_7", "LCI_8",
+  "TMS_LEUCHTRING_L", "TMS_LEUCHTRING_R",
+  "TMS_SML_L", "TMS_SML_R",
+  "TMS_DESIGN_L", "TMS_DESIGN_R",
+  "PDC_LED", "HDC_LED", "SPECIAL_FUNCTION_1_LED", "MSA_LED", "SST_LED",
+]
 
   [[action.param]]
   name = "lamp"
@@ -76,32 +75,70 @@ info = "PLACEHOLDER. Replace identifier with the lighting control DID from SG_Fu
   name = "level"
   datatype = "char"
   min = 0.0
-  max = 100.0
-  info = "Brightness percentage. Remove this parameter if your module is on/off only."
+  max = 1.0
+  info = "0 = off, 1 = on"
 
-# --- Short-circuit counters -------------------------------------------------
-# Optional but strongly recommended: it is what lets the preflight check refuse
-# to drive an output the car has already recorded faults against. Without it the
-# preflight still runs, just with less information.
-#
-# The corresponding Tool32 jobs are status_kurzschlusscounter_abs and
-# status_lampen_kurzschluss_counter.
+# --- Rear outputs ------------------------------------------------------------
+# There is no return-control for this write. Strobes restores each touched
+# output to on and then drops the REM to the default session, as svietlik does.
 [[action]]
-id = "lamp.counters"
-ecu = "FEM_BODY"
-service = 0x2F
-identifier = 0x0000 # PLACEHOLDER
+id = "lamp.set.rem"
+ecu = "REM"
+service = 0x2E
+identifier = 0x4501
 session = 0x03
-verified = false
-info = "PLACEHOLDER. Replace with the short-circuit counter DID. Read-only in practice."
+min_dwell_ms = 40
+verified = true
+info = "REM digital output write. Decorative rear lamps only."
+lamps = [
+  "SL_L", "SL_R", "SL_2_L", "SL_2_R",
+  "NSL_L", "NSL_R",
+  "KZL",
+]
 
   [[action.param]]
   name = "lamp"
   datatype = "char"
-  info = "LAMPNR to query"
+  info = "LAMPNR from LAMPNRTEXTE"
 
-# Lamps present on F-series. FEM_20 omits the rear lamps because those are on
-# the REM, so they are left out here rather than offered and then failing.
+  [[action.param]]
+  name = "level"
+  datatype = "char"
+  min = 0.0
+  max = 1.0
+  info = "0 = off, 1 = on"
+
+# --- Lamp functions ----------------------------------------------------------
+[[action]]
+id = "lamp.func"
+ecu = "FEM_BODY"
+service = 0x2E
+identifier = 0xD542
+session = 0x03
+min_dwell_ms = 40
+verified = true
+info = "LEUCHTEN_FUNKTION. Lights a function for a time in 10 ms ticks; the FEM ends it."
+lamps = [
+  "FN_POSITION", "FN_LOW_BEAM", "FN_DRL", "FN_HIGH_BEAM",
+  "FN_TURN_L", "FN_TURN_R",
+  "FN_FRONT_FOG", "FN_CORNER_L", "FN_CORNER_R",
+  "FN_BRAKE", "FN_REAR_FOG", "FN_REVERSE",
+  "FN_PARKING_L", "FN_PARKING_R",
+  "FN_HAZARD", "FN_INTERIOR",
+]
+
+  [[action.param]]
+  name = "function"
+  datatype = "int"
+  info = "Lamp function code"
+
+  [[action.param]]
+  name = "ticks"
+  datatype = "int"
+  min = 1.0
+  max = 200.0
+  info = "How long to light it, in 10 ms ticks (at most 2 s)"
+
 [lamps]
 available = [
   "AL_L", "AL_R",
@@ -110,12 +147,19 @@ available = [
   "FL_L", "FL_R",
   "POL_L", "POL_R",
   "NSW_L", "NSW_R",
-  "FRA_V_L", "FRA_V_R",
-  "FRA_Z_L", "FRA_Z_R",
   "BIX_L", "BIX_R",
-  "WBL_LED",
   "LCI_0", "LCI_1", "LCI_2", "LCI_3", "LCI_4", "LCI_5", "LCI_6", "LCI_7", "LCI_8",
   "TMS_LEUCHTRING_L", "TMS_LEUCHTRING_R",
   "TMS_SML_L", "TMS_SML_R",
   "TMS_DESIGN_L", "TMS_DESIGN_R",
+  "PDC_LED", "HDC_LED", "SPECIAL_FUNCTION_1_LED", "MSA_LED", "SST_LED",
+  "SL_L", "SL_R", "SL_2_L", "SL_2_R",
+  "NSL_L", "NSL_R",
+  "KZL",
+  "FN_POSITION", "FN_LOW_BEAM", "FN_DRL", "FN_HIGH_BEAM",
+  "FN_TURN_L", "FN_TURN_R",
+  "FN_FRONT_FOG", "FN_CORNER_L", "FN_CORNER_R",
+  "FN_BRAKE", "FN_REAR_FOG", "FN_REVERSE",
+  "FN_PARKING_L", "FN_PARKING_R",
+  "FN_HAZARD", "FN_INTERIOR",
 ]

@@ -41,8 +41,11 @@ pub enum SafetyError {
         required_ms: u64,
     },
 
-    #[error("action '{0}' has an unverified identifier; enable research mode to send it")]
+    #[error("'{0}' needs a verified catalog; this one has placeholder identifiers and cannot be sent")]
     UnverifiedAction(String),
+
+    #[error("lamp 0x{0:02X} cannot be driven: all-lamp and unknown outputs are refused")]
+    InvalidLamp(u8),
 
     #[error("effect '{effect}' drives a legally-regulated signalling device; confirm before running")]
     SafetyCriticalNotConfirmed { effect: String },
@@ -63,6 +66,9 @@ pub struct Preflight {
     pub warnings: Vec<String>,
     /// Whether the catalog's identifiers have been verified on a real car.
     pub catalog_verified: bool,
+    /// Whether short-circuit counters were actually read. When false,
+    /// `degraded_lamps` being empty means "unknown", not "all zero".
+    pub counters_read: bool,
 }
 
 /// A lamp output with a non-zero short-circuit counter.
@@ -78,8 +84,6 @@ pub struct DegradedLamp {
 
 /// Enforces the safety rules.
 pub struct SafetySupervisor {
-    /// Allows transmitting unverified catalog actions. Off by default.
-    research_mode: bool,
     /// Whether the user accepted driving signalling devices.
     safety_critical_confirmed: bool,
     /// Lamps currently held by the tester, so they can all be released.
@@ -94,7 +98,6 @@ pub struct SafetySupervisor {
 impl SafetySupervisor {
     pub fn new(min_dwell: Duration) -> Self {
         Self {
-            research_mode: false,
             safety_critical_confirmed: false,
             held: HashSet::new(),
             last_change: HashMap::new(),
@@ -111,17 +114,6 @@ impl SafetySupervisor {
         self.min_dwell = dwell;
     }
 
-    pub fn research_mode(&self) -> bool {
-        self.research_mode
-    }
-
-    pub fn set_research_mode(&mut self, enabled: bool) {
-        if enabled {
-            tracing::warn!("research mode enabled: unverified catalog actions may be transmitted");
-        }
-        self.research_mode = enabled;
-    }
-
     pub fn set_safety_critical_confirmed(&mut self, confirmed: bool) {
         self.safety_critical_confirmed = confirmed;
     }
@@ -133,11 +125,19 @@ impl SafetySupervisor {
     pub fn evaluate_preflight(
         &mut self,
         dtcs: Vec<Dtc>,
-        counters: HashMap<u8, u8>,
+        counters: Option<HashMap<u8, u8>>,
         catalog_verified: bool,
     ) -> Preflight {
         let mut blockers = Vec::new();
         let mut warnings = Vec::new();
+
+        let counters_read = counters.is_some();
+        if !counters_read {
+            warnings.push(
+                "Short-circuit counters could not be read on this car, so outputs with earlier faults cannot be excluded. Watch for lamp faults after running effects.".to_string(),
+            );
+        }
+        let counters = counters.unwrap_or_default();
 
         let mut degraded_lamps: Vec<DegradedLamp> = counters
             .iter()
@@ -178,8 +178,8 @@ impl SafetySupervisor {
         }
 
         if !catalog_verified {
-            warnings.push(
-                "This catalog contains unverified identifiers. Effects stay disabled until they are confirmed on your car, or research mode is enabled.".to_string(),
+            blockers.push(
+                "This catalog has placeholder identifiers. Strobes will not send them.".to_string(),
             );
         }
 
@@ -190,6 +190,7 @@ impl SafetySupervisor {
             blockers,
             warnings,
             catalog_verified,
+            counters_read,
         };
         self.preflight = Some(preflight.clone());
         preflight
@@ -227,7 +228,7 @@ impl SafetySupervisor {
         if !preflight.passed {
             return Err(SafetyError::PreflightFailed(preflight.blockers.join("; ")));
         }
-        if !catalog_verified && !self.research_mode {
+        if !catalog_verified {
             return Err(SafetyError::UnverifiedAction(effect.id.clone()));
         }
         if effect.touches_safety_critical_lamps() && !self.safety_critical_confirmed {
@@ -238,10 +239,25 @@ impl SafetySupervisor {
         Ok(())
     }
 
-    /// Checks whether a single action may be transmitted.
-    pub fn authorize_action(&self, action: &slt_catalog::Action) -> Result<(), SafetyError> {
-        if !action.verified && !self.research_mode {
-            return Err(SafetyError::UnverifiedAction(action.id.clone()));
+    /// Checks whether one lamp may be driven by hand, under the same rules as
+    /// an effect.
+    pub fn authorize_lamp(&self, lamp: u8, catalog_verified: bool) -> Result<(), SafetyError> {
+        let Some(entry) = slt_catalog::lamp::by_id(lamp) else {
+            return Err(SafetyError::InvalidLamp(lamp));
+        };
+        let Some(preflight) = &self.preflight else {
+            return Err(SafetyError::PreflightRequired);
+        };
+        if !preflight.passed {
+            return Err(SafetyError::PreflightFailed(preflight.blockers.join("; ")));
+        }
+        if !catalog_verified {
+            return Err(SafetyError::UnverifiedAction(entry.code.to_string()));
+        }
+        if entry.safety_critical && !self.safety_critical_confirmed {
+            return Err(SafetyError::SafetyCriticalNotConfirmed {
+                effect: entry.name.to_string(),
+            });
         }
         Ok(())
     }
@@ -329,7 +345,7 @@ mod tests {
     #[test]
     fn clean_car_passes_preflight() {
         let mut sup = supervisor();
-        let report = sup.evaluate_preflight(vec![], HashMap::new(), true);
+        let report = sup.evaluate_preflight(vec![], Some(HashMap::new()), true);
         assert!(report.passed);
         assert!(report.blockers.is_empty());
         assert!(report.degraded_lamps.is_empty());
@@ -339,7 +355,7 @@ mod tests {
     fn locked_out_lamp_blocks_preflight() {
         let mut sup = supervisor();
         let counters = HashMap::from([(0x03u8, SHORT_CIRCUIT_LIMIT)]);
-        let report = sup.evaluate_preflight(vec![], counters, true);
+        let report = sup.evaluate_preflight(vec![], Some(counters), true);
 
         assert!(!report.passed);
         assert_eq!(report.degraded_lamps.len(), 1);
@@ -352,7 +368,7 @@ mod tests {
     fn partially_degraded_lamp_warns_but_does_not_block() {
         let mut sup = supervisor();
         let counters = HashMap::from([(0x03u8, 12)]);
-        let report = sup.evaluate_preflight(vec![], counters, true);
+        let report = sup.evaluate_preflight(vec![], Some(counters), true);
 
         assert!(report.passed);
         assert_eq!(report.degraded_lamps.len(), 1);
@@ -365,7 +381,7 @@ mod tests {
     fn zero_counters_are_not_reported_as_degraded() {
         let mut sup = supervisor();
         let counters = HashMap::from([(0x03u8, 0), (0x04u8, 0)]);
-        let report = sup.evaluate_preflight(vec![], counters, true);
+        let report = sup.evaluate_preflight(vec![], Some(counters), true);
         assert!(report.degraded_lamps.is_empty());
         assert!(report.passed);
     }
@@ -373,7 +389,7 @@ mod tests {
     #[test]
     fn pre_existing_faults_are_recorded_as_a_warning() {
         let mut sup = supervisor();
-        let report = sup.evaluate_preflight(vec![dtc(0x8040B8, 0x08)], HashMap::new(), true);
+        let report = sup.evaluate_preflight(vec![dtc(0x8040B8, 0x08)], Some(HashMap::new()), true);
         assert!(report.passed);
         assert_eq!(report.dtcs_before.len(), 1);
         assert!(report.warnings.iter().any(|w| w.contains("confirmed fault")));
@@ -392,7 +408,7 @@ mod tests {
     #[test]
     fn effects_are_blocked_when_preflight_failed() {
         let mut sup = supervisor();
-        sup.evaluate_preflight(vec![], HashMap::from([(0x03u8, SHORT_CIRCUIT_LIMIT)]), true);
+        sup.evaluate_preflight(vec![], Some(HashMap::from([(0x03u8, SHORT_CIRCUIT_LIMIT)])), true);
         let effect = effect::presets().remove(0);
         assert!(matches!(
             sup.authorize_effect(&effect, true),
@@ -401,24 +417,22 @@ mod tests {
     }
 
     #[test]
-    fn unverified_catalog_blocks_effects_outside_research_mode() {
+    fn unverified_catalog_always_blocks_effects() {
         let mut sup = supervisor();
-        sup.evaluate_preflight(vec![], HashMap::new(), false);
+        sup.evaluate_preflight(vec![], Some(HashMap::new()), false);
         let effect = effect::presets().remove(0);
 
+        // There is no override: placeholder identifiers are never sent.
         assert!(matches!(
             sup.authorize_effect(&effect, false),
-            Err(SafetyError::UnverifiedAction(_))
+            Err(SafetyError::PreflightFailed(_) | SafetyError::UnverifiedAction(_))
         ));
-
-        sup.set_research_mode(true);
-        assert!(sup.authorize_effect(&effect, false).is_ok());
     }
 
     #[test]
     fn safety_critical_effect_needs_confirmation() {
         let mut sup = supervisor();
-        sup.evaluate_preflight(vec![], HashMap::new(), true);
+        sup.evaluate_preflight(vec![], Some(HashMap::new()), true);
 
         let indicators = effect::Effect {
             id: "indicators".into(),
@@ -440,6 +454,31 @@ mod tests {
 
         sup.set_safety_critical_confirmed(true);
         assert!(sup.authorize_effect(&indicators, true).is_ok());
+    }
+
+    #[test]
+    fn unreadable_counters_are_reported_not_assumed_zero() {
+        let mut sup = supervisor();
+        let report = sup.evaluate_preflight(vec![], None, true);
+        assert!(!report.counters_read);
+        assert!(report.warnings.iter().any(|w| w.contains("could not be read")));
+    }
+
+    #[test]
+    fn manual_lamps_follow_the_effect_rules() {
+        let mut sup = supervisor();
+        assert!(matches!(sup.authorize_lamp(0x30, true), Err(SafetyError::PreflightRequired)));
+        sup.evaluate_preflight(vec![], Some(HashMap::new()), true);
+        assert!(sup.authorize_lamp(0x30, true).is_ok());
+        // Brake-light function needs the signal-lamp confirmation.
+        assert!(matches!(
+            sup.authorize_lamp(0xAC, true),
+            Err(SafetyError::SafetyCriticalNotConfirmed { .. })
+        ));
+        sup.set_safety_critical_confirmed(true);
+        assert!(sup.authorize_lamp(0xAC, true).is_ok());
+        // All-lamps is never a manual target.
+        assert!(matches!(sup.authorize_lamp(0xFE, true), Err(SafetyError::InvalidLamp(0xFE))));
     }
 
     #[test]

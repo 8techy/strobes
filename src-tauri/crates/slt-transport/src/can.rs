@@ -33,7 +33,7 @@ pub fn default_response_id(request_id: u16) -> u16 {
     request_id.wrapping_add(8)
 }
 
-/// Shared CAN endpoint used by [`super::Connection::IsoTp`].
+/// Shared CAN endpoint used by [`super::Connection`].
 #[derive(Clone)]
 pub enum CanEndpoint {
     Loopback(Arc<LoopbackBus>),

@@ -64,6 +64,8 @@ export interface Preflight {
   blockers: string[];
   warnings: string[];
   catalog_verified: boolean;
+  /** False when short-circuit counters could not be read at all. */
+  counters_read: boolean;
 }
 
 export interface LampInfo {
@@ -116,7 +118,6 @@ export interface EngineStatus {
   bpm: number | null;
   beatSync: boolean;
   minDwellMs: number;
-  researchMode: boolean;
 }
 
 export type EngineEvent =

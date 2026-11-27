@@ -87,9 +87,13 @@ impl Message {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(PROTOCOL_VERSION)
+    }
+
+    pub fn encode_with(&self, version: u8) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + self.payload.len());
-        out.push(PROTOCOL_VERSION);
-        out.push(!PROTOCOL_VERSION);
+        out.push(version);
+        out.push(!version);
         out.extend_from_slice(&(self.payload_type as u16).to_be_bytes());
         out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         out.extend_from_slice(&self.payload);
@@ -211,27 +215,97 @@ impl VehicleAnnouncement {
 pub struct DoIpConnection {
     stream: TcpStream,
     tester: u16,
+    /// Protocol version the gateway accepted during routing activation.
+    version: u8,
     buffer: Vec<u8>,
     timeout: Duration,
+}
+
+/// Handshakes to try, in the order BMW vehicles actually accept them.
+///
+/// A gateway that dislikes the first version resets the socket instead of
+/// answering. The next attempt uses a fresh connection.
+const ROUTING_ATTEMPTS: &[(u8, u16)] = &[
+    (0x03, 0x0EF3),
+    (0x02, 0x0EF3),
+    (0x03, 0x0EF4),
+    (0x02, 0x0E80),
+];
+
+fn handshake_rejected(err: &TransportError) -> bool {
+    matches!(
+        err,
+        TransportError::ConnectionReset
+            | TransportError::Closed
+            | TransportError::RoutingActivationDenied(_)
+            | TransportError::DoIpNack(_)
+            | TransportError::Timeout(_)
+            | TransportError::MalformedFrame(_)
+    )
 }
 
 impl DoIpConnection {
     /// Connects and performs routing activation, which ISO 13400 requires
     /// before any diagnostic message is accepted.
     pub async fn connect(ip: IpAddr, port: u16, timeout: Duration) -> Result<Self> {
-        let addr = SocketAddr::new(ip, port);
-        let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| TransportError::Timeout(timeout))??;
-        stream.set_nodelay(true)?;
+        let mut last = None;
+        for &(version, tester) in ROUTING_ATTEMPTS {
+            // A TCP timeout means nothing accepted the socket. A timeout after
+            // the socket is open means this version was ignored, so try the next
+            // one on a new connection.
+            let stream = match crate::nic::connect_tcp(SocketAddr::new(ip, port), timeout).await {
+                Ok(stream) => stream,
+                Err(TransportError::Timeout(_)) if last.is_none() => {
+                    return Err(TransportError::Timeout(timeout));
+                }
+                Err(err) if handshake_rejected(&err) => {
+                    tracing::warn!(
+                        error = %err,
+                        version,
+                        tester = format!("0x{tester:04X}"),
+                        "DoIP connection was reset before routing activation"
+                    );
+                    last = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match Self::handshake(stream, timeout, version, tester).await {
+                Ok(conn) => return Ok(conn),
+                Err(err) if handshake_rejected(&err) => {
+                    tracing::warn!(
+                        error = %err,
+                        version,
+                        tester = format!("0x{tester:04X}"),
+                        "DoIP handshake was rejected, trying another"
+                    );
+                    last = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last.unwrap_or(TransportError::Timeout(timeout)))
+    }
 
+    async fn handshake(
+        stream: TcpStream,
+        timeout: Duration,
+        version: u8,
+        tester: u16,
+    ) -> Result<Self> {
         let mut conn = Self {
             stream,
-            tester: TESTER_ADDRESS,
+            tester,
+            version,
             buffer: Vec::with_capacity(1024),
             timeout,
         };
         conn.activate_routing().await?;
+        tracing::info!(
+            version,
+            tester = format!("0x{tester:04X}"),
+            "DoIP routing activated"
+        );
         Ok(conn)
     }
 
@@ -249,7 +323,9 @@ impl DoIpConnection {
 
     async fn activate_routing(&mut self) -> Result<()> {
         let request = Message::routing_activation(self.tester);
-        self.stream.write_all(&request.encode()).await?;
+        self.stream
+            .write_all(&request.encode_with(self.version))
+            .await?;
         self.stream.flush().await?;
 
         loop {
@@ -283,14 +359,53 @@ impl DoIpConnection {
 
     /// Sends a UDS payload to `target` and returns the UDS response.
     pub async fn request(&mut self, target: u16, payload: &[u8]) -> Result<Vec<u8>> {
+        self.drain_stale().await?;
         self.send(target, payload).await?;
         self.receive(target).await
+    }
+
+    /// Throws away replies to earlier requests before a new one is sent, so a
+    /// late answer is never read as the reply to the next request.
+    async fn drain_stale(&mut self) -> Result<()> {
+        loop {
+            let mut chunk = [0u8; 2048];
+            match self.stream.try_read(&mut chunk) {
+                Ok(0) => return Err(TransportError::Closed),
+                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        while let Some((message, consumed)) = decode_message(&self.buffer)? {
+            self.buffer.drain(..consumed);
+            match message.payload_type {
+                PayloadType::AliveCheckRequest => {
+                    let response = Message::new(
+                        PayloadType::AliveCheckResponse,
+                        self.tester.to_be_bytes().to_vec(),
+                    );
+                    self.stream
+                        .write_all(&response.encode_with(self.version))
+                        .await?;
+                    self.stream.flush().await?;
+                }
+                PayloadType::DiagnosticMessage => tracing::warn!(
+                    target: "wire",
+                    payload = %crate::policy::hex(&message.payload),
+                    "discarding a late reply to an earlier request"
+                ),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Sends a diagnostic message without waiting for a response.
     pub async fn send(&mut self, target: u16, payload: &[u8]) -> Result<()> {
         let message = Message::diagnostic(self.tester, target, payload);
-        self.stream.write_all(&message.encode()).await?;
+        self.stream
+            .write_all(&message.encode_with(self.version))
+            .await?;
         self.stream.flush().await?;
         Ok(())
     }
@@ -319,31 +434,28 @@ impl DoIpConnection {
                         PayloadType::AliveCheckResponse,
                         self.tester.to_be_bytes().to_vec(),
                     );
-                    self.stream.write_all(&response.encode()).await?;
+                    self.stream
+                        .write_all(&response.encode_with(self.version))
+                        .await?;
                     self.stream.flush().await?;
                     continue;
                 }
                 PayloadType::DiagnosticMessage => {
                     let (source, destination, uds) = message.as_diagnostic()?;
-                    // A message aimed at this tester is the reply. Dropping it
-                    // because the source is not the exact logical address we
-                    // requested makes every probe wait out the timeout.
-                    if source != target && destination != self.tester {
-                        tracing::warn!(
-                            expected = format!("0x{target:04X}"),
-                            actual = format!("0x{source:04X}"),
-                            "discarding response from unexpected ECU"
-                        );
-                        continue;
+                    // Only a reply from the ECU that was asked, to this
+                    // tester, is the answer. Anything else is a late or stray
+                    // reply and must not be taken for this request's result.
+                    if source == target && destination == self.tester {
+                        return Ok(uds.to_vec());
                     }
-                    if source != target {
-                        tracing::warn!(
-                            expected = format!("0x{target:04X}"),
-                            actual = format!("0x{source:04X}"),
-                            "accepting diagnostic response addressed to this tester"
-                        );
-                    }
-                    return Ok(uds.to_vec());
+                    tracing::warn!(
+                        target: "wire",
+                        expected = format!("0x{target:04X}"),
+                        actual = format!("0x{source:04X}"),
+                        payload = %crate::policy::hex(uds),
+                        "discarding response from an ECU that was not asked"
+                    );
+                    continue;
                 }
                 other => {
                     tracing::debug!(?other, "ignoring unexpected message");

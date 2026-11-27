@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use slt_transport::{EcuAddress, Protocol};
-use slt_uds::{IoControl, RoutineControl};
+use slt_uds::IoControl;
 
 pub use lamp::{Lamp, LampGroup};
 
@@ -44,7 +44,9 @@ pub enum CatalogError {
     #[error("action '{action}' references ECU '{ecu}', which the catalog does not define")]
     UnknownEcu { action: String, ecu: String },
 
-    #[error("action '{action}' uses service 0x{service:02X}; only 0x2F and 0x31 are supported")]
+    #[error(
+        "action '{action}' uses service 0x{service:02X}; only 0x2E and 0x2F are supported"
+    )]
     UnsupportedService { action: String, service: u8 },
 
     #[error("action '{0}' has no parameters, so there is nothing to actuate")]
@@ -69,6 +71,9 @@ pub enum CatalogError {
 
     #[error("no action named '{0}' in this catalog")]
     UnknownAction(String),
+
+    #[error("action '{action}' lists lamp '{lamp}', which is not in the lamp index")]
+    UnknownLamp { action: String, lamp: String },
 }
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
@@ -219,9 +224,10 @@ pub struct Action {
     pub id: String,
     /// Name of an ECU defined in the same catalog.
     pub ecu: String,
-    /// `0x2F` (InputOutputControlByIdentifier) or `0x31` (RoutineControl).
+    /// `0x2F` (InputOutputControlByIdentifier) or `0x2E` (WriteDataByIdentifier).
+    /// RoutineControl (`0x31`) is refused: routines can change module modes.
     pub service: u8,
-    /// DID for `0x2F`, RID for `0x31`.
+    /// Data identifier.
     pub identifier: u16,
     /// Session required before this action works. Almost always `0x03`.
     #[serde(default = "extended_session")]
@@ -241,6 +247,10 @@ pub struct Action {
     /// unverified actions outside research mode.
     #[serde(default)]
     pub verified: bool,
+    /// Lamp codes this action drives. Empty means every lamp not claimed by a
+    /// more specific `lamp.set` action.
+    #[serde(default)]
+    pub lamps: Vec<String>,
     #[serde(default, rename = "param")]
     pub params: Vec<Param>,
     #[serde(default)]
@@ -278,21 +288,21 @@ impl Action {
 
     /// Builds the UDS request that hands the output back to the ECU.
     ///
-    /// Release carries no parameters: `ReturnControlToECU` and `StopRoutine` both
-    /// take only the identifier.
+    /// `ReturnControlToECU` takes only the identifier here; the caller appends
+    /// the output to hand back.
     pub fn encode_release(&self) -> Vec<u8> {
         self.header(self.control_release)
     }
 
     /// Builds the service, identifier and control-parameter prefix.
     ///
-    /// The byte order differs between the two services: `0x2F` puts the
-    /// identifier before the control parameter, `0x31` puts the sub-function
-    /// first. Getting this backwards yields `incorrectMessageLength`.
+    /// `0x2F` puts a control parameter after the identifier; `0x2E` has none.
     fn header(&self, control: u8) -> Vec<u8> {
         let [hi, lo] = self.identifier.to_be_bytes();
         match self.service {
-            slt_uds::sid::ROUTINE_CONTROL => vec![self.service, control, hi, lo],
+            // 2E <DID> <data…> — no control parameter byte.
+            slt_uds::sid::WRITE_DATA_BY_IDENTIFIER => vec![self.service, hi, lo],
+            // 2F <DID> <control> <data…>
             _ => vec![self.service, hi, lo, control],
         }
     }
@@ -303,15 +313,6 @@ impl Action {
             0x01 => Some(IoControl::ResetToDefault),
             0x02 => Some(IoControl::FreezeCurrentState),
             0x03 => Some(IoControl::ShortTermAdjustment),
-            _ => None,
-        }
-    }
-
-    pub fn routine_control_actuate(&self) -> Option<RoutineControl> {
-        match self.control_actuate {
-            0x01 => Some(RoutineControl::Start),
-            0x02 => Some(RoutineControl::Stop),
-            0x03 => Some(RoutineControl::RequestResults),
             _ => None,
         }
     }
@@ -401,7 +402,7 @@ impl Catalog {
             }
             if !matches!(
                 action.service,
-                slt_uds::sid::IO_CONTROL_BY_IDENTIFIER | slt_uds::sid::ROUTINE_CONTROL
+                slt_uds::sid::WRITE_DATA_BY_IDENTIFIER | slt_uds::sid::IO_CONTROL_BY_IDENTIFIER
             ) {
                 return Err(CatalogError::UnsupportedService {
                     action: action.id.clone(),
@@ -416,6 +417,14 @@ impl Catalog {
                     return Err(CatalogError::ZeroDivisor {
                         action: action.id.clone(),
                         param: param.name.clone(),
+                    });
+                }
+            }
+            for lamp in &action.lamps {
+                if lamp::by_code(lamp).is_none() {
+                    return Err(CatalogError::UnknownLamp {
+                        action: action.id.clone(),
+                        lamp: lamp.clone(),
                     });
                 }
             }
@@ -546,38 +555,14 @@ min_dwell_ms = 40
     }
 
     #[test]
-    fn routine_control_puts_sub_function_first() {
-        let text = r#"
-schema_version = 1
-[chassis]
-id = "G2x"
-name = "BMW G20"
-transport = "doip"
-[[ecu]]
-name = "BDC"
-address = 0x40
-[[action]]
-id = "bdc.routine"
-ecu = "BDC"
-service = 0x31
-identifier = 0xA001
-control_actuate = 0x01
-control_release = 0x02
-  [[action.param]]
-  name = "lamp"
-"#;
-        let catalog = Catalog::from_toml("g.toml", text).unwrap();
-        let action = catalog.action("bdc.routine").unwrap();
-
-        let mut values = HashMap::new();
-        values.insert("lamp".to_string(), 3.0);
-
-        // 31 01 A0 01 03
-        assert_eq!(
-            action.encode_actuate(&values).unwrap(),
-            vec![0x31, 0x01, 0xA0, 0x01, 0x03]
-        );
-        assert_eq!(action.encode_release(), vec![0x31, 0x02, 0xA0, 0x01]);
+    fn routine_control_actions_are_refused() {
+        // A RoutineControl action is how a probe set flash energy mode on a
+        // real car. Catalogs may not describe one.
+        let text = SAMPLE.replace("service = 0x2F", "service = 0x31");
+        assert!(matches!(
+            Catalog::from_toml("bad.toml", &text),
+            Err(CatalogError::UnsupportedService { service: 0x31, .. })
+        ));
     }
 
     #[test]
@@ -673,10 +658,10 @@ control_release = 0x02
 
     #[test]
     fn unsupported_service_fails_validation() {
-        let text = SAMPLE.replace("service = 0x2F", "service = 0x2E");
+        let text = SAMPLE.replace("service = 0x2F", "service = 0x3D");
         assert!(matches!(
             Catalog::from_toml("bad.toml", &text),
-            Err(CatalogError::UnsupportedService { service: 0x2E, .. })
+            Err(CatalogError::UnsupportedService { service: 0x3D, .. })
         ));
     }
 

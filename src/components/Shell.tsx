@@ -176,6 +176,8 @@ function ThemeToggle() {
 export function Shell() {
   const refreshStatus = useStore((s) => s.refreshStatus);
   const refreshEngine = useStore((s) => s.refreshEngine);
+  const ensureCatalog = useStore((s) => s.ensureCatalog);
+  const status = useStore((s) => s.status);
   const applyLampVisual = useStore((s) => s.applyLampVisual);
   const clearLampVisuals = useStore((s) => s.clearLampVisuals);
   const setError = useStore((s) => s.setError);
@@ -191,6 +193,13 @@ export function Shell() {
     }, 2000);
     return () => window.clearInterval(timer);
   }, [refreshStatus, refreshEngine]);
+
+  // Connected sessions that skipped catalog load (empty catalog dir) get healed
+  // as soon as chassis TOMLs are findable again.
+  useEffect(() => {
+    if (!status?.connected || status.catalogId) return;
+    void ensureCatalog();
+  }, [status?.connected, status?.catalogId, status?.protocol, ensureCatalog]);
 
   // Mirror engine steps onto the on-screen car so the preview matches reality.
   useEffect(() => {

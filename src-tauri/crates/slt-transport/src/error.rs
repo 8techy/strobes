@@ -7,7 +7,15 @@ use std::io;
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     #[error("i/o error: {0}")]
-    Io(#[from] io::Error),
+    Io(io::Error),
+
+    /// Windows os error 10054. The gateway accepted the TCP handshake and then
+    /// reset it. That happens when the packet leaves the wrong adapter, when
+    /// another diagnostic tool already holds the socket, or when ignition is off.
+    #[error(
+        "the gateway closed the connection. Use the ENET adapter, turn the ignition on, and disconnect any other diagnostic tool (os error 10054)"
+    )]
+    ConnectionReset,
 
     #[error("connection closed by peer")]
     Closed,
@@ -37,6 +45,13 @@ pub enum TransportError {
 
     #[error("response arrived from ECU 0x{actual:04X} but 0x{expected:04X} was addressed")]
     UnexpectedResponder { expected: u16, actual: u16 },
+
+    /// The request is not on the connection's allowlist and was not sent.
+    #[error("{0}")]
+    Blocked(crate::policy::Denied),
+
+    #[error("ECU address 0x{0:04X} does not fit the one-byte HSFZ address")]
+    AddressOutOfRange(u16),
 
     /// ISO-TP over SocketCAN (or another CAN backend) is scaffolded but not wired.
     #[error("ISO-TP transport is not connected to a CAN adapter yet: {0}")]
@@ -162,6 +177,20 @@ impl std::fmt::Display for DoIpNackCode {
             Self::UnknownNetwork => f.write_str("unknown network"),
             Self::TransportProtocolError => f.write_str("transport protocol error"),
             Self::Other(c) => write!(f, "unspecified nack (code 0x{c:02X})"),
+        }
+    }
+}
+
+impl From<io::Error> for TransportError {
+    fn from(err: io::Error) -> Self {
+        let reset = matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+        ) || matches!(err.raw_os_error(), Some(10053 | 10054));
+        if reset {
+            Self::ConnectionReset
+        } else {
+            Self::Io(err)
         }
     }
 }

@@ -118,8 +118,9 @@ impl Effect {
                 ));
             }
             for command in &step.commands {
-                let known = slt_catalog::lamp::by_id(command.lamp).is_some()
-                    || command.lamp == slt_catalog::lamp::ALL_LAMPS;
+                // All-lamps (0xFE) is refused: it would switch signal lamps
+                // without the signal-lamp confirmation.
+                let known = slt_catalog::lamp::by_id(command.lamp).is_some();
                 if !known {
                     return Err(format!(
                         "step {} of effect '{}' references undefined lamp 0x{:02X}",
@@ -333,8 +334,8 @@ pub fn presets() -> Vec<Effect> {
             timing: Timing::Fixed,
             steps: {
                 // Outer = low beam, rings/TFL = angel eyes, fog = bumper, SL = rear bars.
-                const left_on: &[u8] = &[NSW_L, RING_L, TFL_L, 0x01, 0x07, SL_L, SL2_L];
-                const right_on: &[u8] = &[NSW_R, RING_R, TFL_R, 0x02, 0x08, SL_R, SL2_R];
+                const LEFT_ON: &[u8] = &[NSW_L, RING_L, TFL_L, 0x01, 0x07, SL_L, SL2_L];
+                const RIGHT_ON: &[u8] = &[NSW_R, RING_R, TFL_R, 0x02, 0x08, SL_R, SL2_R];
                 let side = |on: &[u8], off: &[u8]| -> Vec<LampCommand> {
                     on.iter()
                         .map(|&l| LampCommand::on(l))
@@ -342,27 +343,27 @@ pub fn presets() -> Vec<Effect> {
                         .collect()
                 };
                 let both = |level: u8| -> Vec<LampCommand> {
-                    left_on
+                    LEFT_ON
                         .iter()
-                        .chain(right_on.iter())
+                        .chain(RIGHT_ON.iter())
                         .map(|&l| LampCommand::at(l, level))
                         .collect()
                 };
                 vec![
                     Step {
-                        commands: side(left_on, right_on),
+                        commands: side(LEFT_ON, RIGHT_ON),
                         duration_ms: 70,
                     },
                     Step {
-                        commands: side(right_on, left_on),
+                        commands: side(RIGHT_ON, LEFT_ON),
                         duration_ms: 70,
                     },
                     Step {
-                        commands: side(left_on, right_on),
+                        commands: side(LEFT_ON, RIGHT_ON),
                         duration_ms: 70,
                     },
                     Step {
-                        commands: side(right_on, left_on),
+                        commands: side(RIGHT_ON, LEFT_ON),
                         duration_ms: 70,
                     },
                     Step {

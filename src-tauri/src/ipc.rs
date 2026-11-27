@@ -106,6 +106,9 @@ pub async fn connect_vehicle(
     let info = client.read_vehicle_info().await;
 
     let mut session = state.session.lock().await;
+    // A previous connection may still hold outputs. Hand them back over that
+    // connection before it is replaced.
+    session.disconnect().await;
     session.client = Some(Arc::new(client));
     session.protocol = Some(protocol);
     session.host = Some(host);
@@ -113,7 +116,7 @@ pub async fn connect_vehicle(
     // The engine only exists once a catalog is loaded, so a failure here is
     // expected and not worth surfacing as a connection failure.
     if session.catalog.is_some() {
-        if let Err(e) = session.build_engine() {
+        if let Err(e) = session.build_engine().await {
             tracing::warn!(error = %e, "connected but could not build the engine");
         }
     }
@@ -136,10 +139,7 @@ pub async fn connection_status(state: State<'_, AppState>) -> Result<ConnectionS
         protocol: session.protocol.map(|p| p.as_str().to_string()),
         host: session.host.clone(),
         catalog_id: session.catalog.as_ref().map(|c| c.chassis.id.clone()),
-        catalog_verified: session
-            .catalog
-            .as_ref()
-            .is_some_and(|c| c.fully_verified()),
+        catalog_verified: session.catalog.as_deref().is_some_and(lamp_actions_verified),
         engine_ready: session.engine.is_some(),
         simulator_running: session.simulator.is_some(),
     })
@@ -165,37 +165,153 @@ pub async fn scan_ecus(state: State<'_, AppState>) -> Result<Vec<EcuScanResult>,
     Ok(client.scan_lighting_ecus().await)
 }
 
+/// Whether every lamp-control action in the catalog has a confirmed identifier.
+fn lamp_actions_verified(catalog: &Catalog) -> bool {
+    let actions: Vec<_> = catalog
+        .actions
+        .iter()
+        .filter(|action| action.id.starts_with("lamp.") && action.id != "lamp.counters")
+        .collect();
+    !actions.is_empty() && actions.iter().all(|action| action.verified)
+}
+
+/// Body modules that own lamp commands. Without a catalog this is the FEM/BDC.
+fn lighting_targets(catalog: Option<&Catalog>) -> Vec<EcuAddress> {
+    let Some(catalog) = catalog else {
+        return vec![slt_transport::ecu::FEM_BODY];
+    };
+    let mut targets: Vec<EcuAddress> = catalog
+        .actions
+        .iter()
+        .filter(|action| action.id.starts_with("lamp.") && action.id != "lamp.counters")
+        .filter_map(|action| catalog.action_address(action).ok())
+        .collect();
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
+        vec![slt_transport::ecu::FEM_BODY]
+    } else {
+        targets
+    }
+}
+
+/// Reads fault codes from every lighting module that answers.
+///
+/// A missing rear module must not hide codes stored on the body controller,
+/// and a silent body controller must not be reported as an empty code list.
+async fn read_present_dtcs(
+    client: &slt_uds::UdsClient,
+    targets: &[EcuAddress],
+) -> Result<Vec<Dtc>, String> {
+    let mut codes = Vec::new();
+    let mut answered = false;
+    let mut last_err = None;
+    for address in targets {
+        if client.probe_detail(*address).await.is_err() {
+            continue;
+        }
+        match client.read_dtcs(*address, STATUS_MASK_ALL).await {
+            Ok(mut found) => {
+                answered = true;
+                codes.append(&mut found);
+            }
+            Err(err) => {
+                last_err = Some(format!("{address} did not report fault codes: {err}"));
+            }
+        }
+    }
+    if !answered {
+        return Err(last_err.unwrap_or_else(|| {
+            "no lighting module answered, so fault codes could not be read".to_string()
+        }));
+    }
+    codes.sort_by_key(|dtc| dtc.code);
+    codes.dedup_by_key(|dtc| dtc.code);
+    Ok(codes)
+}
+
 #[tauri::command]
 pub async fn read_dtcs(
     state: State<'_, AppState>,
     ecu: Option<u16>,
 ) -> Result<Vec<Dtc>, String> {
-    let client = {
+    let (client, targets) = {
         let session = state.session.lock().await;
-        session.require_client()?
+        let client = session.require_client()?;
+        let targets = if let Some(explicit) = ecu {
+            vec![EcuAddress::new(explicit)]
+        } else {
+            lighting_targets(session.catalog.as_deref())
+        };
+        (client, targets)
     };
-    let address = EcuAddress::new(ecu.unwrap_or(slt_transport::ecu::FEM_BODY.0));
-    client
-        .read_dtcs(address, STATUS_MASK_ALL)
-        .await
-        .map_err(|e| e.to_string())
+    read_present_dtcs(&client, &targets).await
 }
 
 #[tauri::command]
+/// Clears stored fault codes (FS_LOESCHEN, `14 FF FF FF`) on lighting modules.
+///
+/// Only the primary fault memory is cleared, never the info memory or anything
+/// started as a routine. The codes are read and written to the wire log first,
+/// so the record survives the clear.
 pub async fn clear_dtcs(state: State<'_, AppState>, ecu: Option<u16>) -> Result<(), String> {
-    let client = {
+    let (client, targets) = {
         let session = state.session.lock().await;
-        session.require_client()?
+        let client = session.require_client()?;
+        let lighting = lighting_targets(session.catalog.as_deref());
+        let targets = match ecu {
+            Some(explicit) if lighting.contains(&EcuAddress::new(explicit)) => {
+                vec![EcuAddress::new(explicit)]
+            }
+            Some(explicit) => {
+                return Err(format!(
+                    "0x{explicit:02X} is not a lighting module, so Strobes will not clear its codes"
+                ))
+            }
+            None => lighting,
+        };
+        (client, targets)
     };
-    let address = EcuAddress::new(ecu.unwrap_or(slt_transport::ecu::FEM_BODY.0));
-    client
-        .start_session(address, UdsSession::Extended)
-        .await
-        .map_err(|e| format!("{address} did not open a diagnostic session: {e}"))?;
-    client
-        .clear_dtcs(address)
-        .await
-        .map_err(|e| format!("{address} did not clear fault codes: {e}"))
+
+    let mut cleared = 0usize;
+    let mut last_err = None;
+    for address in targets {
+        if client.probe_detail(address).await.is_err() {
+            continue;
+        }
+        match client.read_dtcs(address, STATUS_MASK_ALL).await {
+            Ok(codes) => {
+                let list: Vec<String> = codes.iter().map(|dtc| dtc.code_hex.clone()).collect();
+                tracing::warn!(
+                    target: "wire",
+                    ecu = %address,
+                    codes = %list.join(" "),
+                    "fault codes recorded before clearing"
+                );
+            }
+            Err(err) => {
+                last_err = Some(format!(
+                    "{address} did not report its codes, so they were not cleared: {err}"
+                ));
+                continue;
+            }
+        }
+        if let Err(err) = client.start_session(address, UdsSession::Extended).await {
+            last_err = Some(format!("{address} did not open a diagnostic session: {err}"));
+            continue;
+        }
+        if let Err(err) = client.clear_dtcs(address).await {
+            last_err = Some(format!("{address} did not clear fault codes: {err}"));
+            continue;
+        }
+        cleared += 1;
+    }
+    if cleared == 0 {
+        return Err(last_err.unwrap_or_else(|| {
+            "no lighting module answered, so no fault codes were cleared".to_string()
+        }));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -208,7 +324,9 @@ pub async fn read_short_circuit_counters(
         (session.client.clone(), session.catalog.clone())
     };
     let counters = match (client, catalog) {
-        (Some(client), Some(catalog)) => state::read_counters(&client, &catalog).await,
+        (Some(client), Some(catalog)) => state::read_counters(&client, &catalog)
+            .await
+            .ok_or_else(|| "Short-circuit counters could not be read on this car.".to_string())?,
         _ => HashMap::new(),
     };
     // Keys are stringified because JSON object keys must be strings, and hex is
@@ -225,10 +343,7 @@ pub async fn run_safety_preflight(state: State<'_, AppState>) -> Result<Prefligh
     let (client, catalog, catalog_verified, engine) = {
         let session = state.session.lock().await;
         let client = session.require_client()?;
-        let catalog_verified = session
-            .catalog
-            .as_ref()
-            .is_some_and(|c| c.fully_verified());
+        let catalog_verified = session.catalog.as_deref().is_some_and(lamp_actions_verified);
         (
             client,
             session.catalog.clone(),
@@ -237,18 +352,10 @@ pub async fn run_safety_preflight(state: State<'_, AppState>) -> Result<Prefligh
         )
     };
 
-    let dtcs = client
-        .read_dtcs(slt_transport::ecu::FEM_BODY, STATUS_MASK_ALL)
-        .await
-        .map_err(|e| {
-            format!(
-                "{} did not report fault codes: {e}",
-                slt_transport::ecu::FEM_BODY
-            )
-        })?;
+    let dtcs = read_present_dtcs(&client, &lighting_targets(catalog.as_deref())).await?;
     let counters = match catalog {
         Some(catalog) => state::read_counters(&client, &catalog).await,
-        None => HashMap::new(),
+        None => None,
     };
 
     // Evaluated on a throwaway supervisor, then handed to the engine's own.
@@ -266,6 +373,15 @@ pub async fn run_safety_preflight(state: State<'_, AppState>) -> Result<Prefligh
 
 // -- Catalog ---------------------------------------------------------------
 
+fn catalog_search_roots(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let chassis = dir.join("chassis");
+    if chassis.is_dir() {
+        vec![chassis, dir.to_path_buf()]
+    } else {
+        vec![dir.to_path_buf()]
+    }
+}
+
 #[tauri::command]
 pub async fn list_catalogs(state: State<'_, AppState>) -> Result<Vec<CatalogSummary>, String> {
     let dir = {
@@ -277,30 +393,39 @@ pub async fn list_catalogs(state: State<'_, AppState>) -> Result<Vec<CatalogSumm
     };
 
     let mut summaries = Vec::new();
-    let entries = std::fs::read_dir(&dir)
-        .map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+    let mut seen = std::collections::HashSet::new();
+    for root in catalog_search_roots(&dir) {
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(e) => return Err(format!("could not read {}: {e}", root.display())),
+        };
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        match Catalog::load(&path) {
-            Ok(catalog) => summaries.push(CatalogSummary {
-                path: path.display().to_string(),
-                chassis_id: catalog.chassis.id.clone(),
-                name: catalog.chassis.name.clone(),
-                transport: match catalog.chassis.transport {
-                    Protocol::Hsfz => "HSFZ".into(),
-                    Protocol::DoIp => "DoIP".into(),
-                    Protocol::IsoTp => "ISO-TP".into(),
-                },
-                action_count: catalog.actions.len(),
-                verified: catalog.fully_verified(),
-                notes: catalog.chassis.notes.clone(),
-            }),
-            // A broken catalog should not hide the working ones.
-            Err(e) => tracing::warn!(path = %path.display(), error = %e, "skipping catalog"),
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let key = path.display().to_string();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            match Catalog::load(&path) {
+                Ok(catalog) => summaries.push(CatalogSummary {
+                    path: key,
+                    chassis_id: catalog.chassis.id.clone(),
+                    name: catalog.chassis.name.clone(),
+                    transport: match catalog.chassis.transport {
+                        Protocol::Hsfz => "HSFZ".into(),
+                        Protocol::DoIp => "DoIP".into(),
+                        Protocol::IsoTp => "ISO-TP".into(),
+                    },
+                    action_count: catalog.actions.len(),
+                    verified: catalog.fully_verified(),
+                    notes: catalog.chassis.notes.clone(),
+                }),
+                // A broken catalog should not hide the working ones.
+                Err(e) => tracing::warn!(path = %path.display(), error = %e, "skipping catalog"),
+            }
         }
     }
     summaries.sort_by(|a, b| a.chassis_id.cmp(&b.chassis_id));
@@ -315,7 +440,7 @@ pub async fn load_catalog(state: State<'_, AppState>, path: String) -> Result<St
     let mut session = state.session.lock().await;
     session.catalog = Some(Arc::new(catalog));
     if session.client.is_some() {
-        session.build_engine()?;
+        session.build_engine().await?;
     }
     Ok(id)
 }
@@ -451,15 +576,20 @@ pub async fn set_beat_sync(state: State<'_, AppState>, enabled: bool) -> Result<
         .map_err(|e| e.to_string())
 }
 
-/// Lets the effects screen send a catalog whose identifiers are still placeholders.
+/// Records that the user accepted driving brake, turn, reverse and hazard
+/// lamps for this session. They are only ever sent as self-expiring lamp
+/// functions.
 #[tauri::command]
-pub async fn set_research_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+pub async fn set_safety_critical_confirmed(
+    state: State<'_, AppState>,
+    confirmed: bool,
+) -> Result<(), String> {
     let engine = {
         let session = state.session.lock().await;
         session.require_engine()?
     };
     engine
-        .set_research_mode(enabled)
+        .set_safety_critical_confirmed(confirmed)
         .await
         .map_err(|e| e.to_string())
 }

@@ -57,24 +57,31 @@ impl Default for AppState {
     }
 }
 
-/// Locates the bundled catalog directory.
+/// Locates the bundled chassis catalog directory.
 ///
-/// Walks up from the executable and the working directory because the layout
-/// differs between `tauri dev` (running from the repo) and an installed bundle.
+/// Shipped files live under `catalog/chassis/*.toml`. Prefer that folder, then
+/// fall back to a flat `catalog/` layout. Walks up from the executable and the
+/// working directory because the layout differs between `tauri dev` (running
+/// from the repo) and an installed bundle.
 fn default_catalog_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+
+    let mut push_for = |root: PathBuf| {
+        candidates.push(root.join("catalog").join("chassis"));
+        candidates.push(root.join("catalog"));
+    };
 
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent().map(Path::to_path_buf);
         while let Some(current) = dir {
-            candidates.push(current.join("catalog"));
+            push_for(current.clone());
             dir = current.parent().map(Path::to_path_buf);
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir = Some(cwd);
         while let Some(current) = dir {
-            candidates.push(current.join("catalog"));
+            push_for(current.clone());
             dir = current.parent().map(Path::to_path_buf);
         }
     }
@@ -102,7 +109,15 @@ impl Session {
     }
 
     /// Builds the engine for the current client and catalog.
-    pub fn build_engine(&mut self) -> Result<(), String> {
+    ///
+    /// Any existing engine is told to hand everything back first. Dropping it
+    /// without that would stop its task with outputs still held.
+    pub async fn build_engine(&mut self) -> Result<(), String> {
+        if let Some(previous) = self.engine.take() {
+            if let Err(e) = previous.panic_stop().await {
+                tracing::warn!(error = %e, "could not release outputs before rebuilding the engine");
+            }
+        }
         let client = self
             .client
             .clone()
@@ -150,10 +165,14 @@ pub async fn connect(
     Ok(UdsClient::new(connection))
 }
 
-/// Reads short-circuit counters, returning an empty map when unsupported.
-pub async fn read_counters(client: &Arc<UdsClient>, catalog: &Arc<Catalog>) -> HashMap<u8, u8> {
+/// Reads short-circuit counters. `None` when this car or catalog cannot
+/// provide them, which the preflight reports instead of assuming zero.
+pub async fn read_counters(
+    client: &Arc<UdsClient>,
+    catalog: &Arc<Catalog>,
+) -> Option<HashMap<u8, u8>> {
     match Actuator::new(Arc::clone(client), Arc::clone(catalog)) {
         Ok(actuator) => actuator.read_short_circuit_counters().await,
-        Err(_) => HashMap::new(),
+        Err(_) => None,
     }
 }

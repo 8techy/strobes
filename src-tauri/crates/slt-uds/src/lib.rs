@@ -13,7 +13,7 @@ pub mod service;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use slt_transport::{Connection, EcuAddress, Protocol, TransportError};
+use slt_transport::{Connection, EcuAddress, Policy, Protocol, TransportError};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
@@ -53,6 +53,9 @@ pub type Result<T> = std::result::Result<T, UdsError>;
 /// How many consecutive `responsePending` answers to tolerate.
 const MAX_PENDING_RESPONSES: u32 = 30;
 
+/// How many replies to other services to skip while waiting for an answer.
+const MAX_STRAY_RESPONSES: u32 = 5;
+
 /// Default per-request timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2000);
 
@@ -67,67 +70,35 @@ pub const PENDING_TIMEOUT: Duration = Duration::from_secs(15);
 /// leaves room for a couple of missed messages before the session lapses.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(2000);
 
-/// Refuses to transmit requests that could damage a vehicle or persist changes.
+/// Explains, at the UDS layer, why a request will not be sent.
 ///
-/// This is enforced at the lowest layer that still understands UDS semantics, so
-/// no catalog entry, effect definition or UI path can bypass it.
-#[derive(Debug, Clone)]
+/// The decision itself is made by [`slt_transport::Policy`], which every
+/// [`Connection`] enforces before writing. Checking here as well gives a clear
+/// error before the connection lock is taken, and keeps one rule set.
+#[derive(Debug, Clone, Copy)]
 pub struct SafetyGuard {
-    /// Allow `WriteDataByIdentifier`. Off, and there is no UI to turn it on.
-    allow_persistent_writes: bool,
-    /// Allow requests to the engine control module.
-    allow_powertrain: bool,
+    policy: Policy,
 }
 
 impl Default for SafetyGuard {
+    /// The strict real-vehicle rules.
     fn default() -> Self {
         Self {
-            allow_persistent_writes: false,
-            allow_powertrain: false,
+            policy: Policy::BmwF,
         }
     }
 }
 
 impl SafetyGuard {
+    pub fn for_policy(policy: Policy) -> Self {
+        Self { policy }
+    }
+
     /// Checks a request before it goes on the wire.
     pub fn check(&self, ecu: EcuAddress, payload: &[u8]) -> Result<()> {
-        let Some(&sid) = payload.first() else {
-            return Err(UdsError::Blocked("empty request".into()));
-        };
-
-        if (ecu == slt_transport::ecu::DME || ecu == slt_transport::zn8::ECM_REQUEST)
-            && !self.allow_powertrain
-        {
-            return Err(UdsError::Blocked(format!(
-                "refusing to address the engine control module at {ecu}"
-            )));
-        }
-
-        match sid {
-            // Entering programming session is the first step of flashing. There
-            // is no legitimate reason for a light show application to do it, and
-            // an interrupted flash bricks the module.
-            sid::DIAGNOSTIC_SESSION_CONTROL
-                if payload.get(1) == Some(&(Session::Programming as u8)) =>
-            {
-                Err(UdsError::Blocked(
-                    "refusing to enter programming session, which is the precursor to flashing"
-                        .into(),
-                ))
-            }
-            // Writes persist across ignition cycles, so a mistake is not
-            // self-healing the way an actuation is.
-            sid::WRITE_DATA_BY_IDENTIFIER if !self.allow_persistent_writes => {
-                Err(UdsError::Blocked(
-                    "refusing WriteDataByIdentifier: Strobes never makes persistent changes"
-                        .into(),
-                ))
-            }
-            sid::ECU_RESET => Err(UdsError::Blocked(
-                "refusing ECUReset: resetting a body controller mid-drive is unsafe".into(),
-            )),
-            _ => Ok(()),
-        }
+        self.policy
+            .check(ecu, payload)
+            .map_err(|denied| UdsError::Blocked(denied.to_string()))
     }
 }
 
@@ -159,11 +130,12 @@ pub struct UdsClient {
     /// connection, and reading it should not require taking the lock.
     protocol: Protocol,
     guard: SafetyGuard,
-    keepalive: StdMutex<Option<KeepaliveHandle>>,
+    keepalive: StdMutex<Vec<KeepaliveHandle>>,
 }
 
-/// Owns the background TesterPresent task and stops it on drop.
+/// Owns one background TesterPresent task and stops it on drop.
 struct KeepaliveHandle {
+    ecu: EcuAddress,
     handle: JoinHandle<()>,
 }
 
@@ -176,11 +148,12 @@ impl Drop for KeepaliveHandle {
 impl UdsClient {
     pub fn new(connection: Connection) -> Self {
         let protocol = connection.protocol();
+        let guard = SafetyGuard::for_policy(connection.policy());
         Self {
             connection: Arc::new(Mutex::new(connection)),
             protocol,
-            guard: SafetyGuard::default(),
-            keepalive: StdMutex::new(None),
+            guard,
+            keepalive: StdMutex::new(Vec::new()),
         }
     }
 
@@ -201,10 +174,13 @@ impl UdsClient {
         let mut response = connection.request(ecu, payload).await?;
 
         let mut pending_count = 0;
+        let mut stray_count = 0;
         loop {
             match interpret(ecu, expected_sid, &response) {
                 Ok(body) => return Ok(body.to_vec()),
-                Err(UdsError::NegativeResponse { nrc, .. }) if nrc.is_response_pending() => {
+                Err(UdsError::NegativeResponse { nrc, sid, .. })
+                    if sid == expected_sid && nrc.is_response_pending() =>
+                {
                     pending_count += 1;
                     if pending_count > MAX_PENDING_RESPONSES {
                         return Err(UdsError::TooManyPendingResponses(pending_count));
@@ -215,6 +191,21 @@ impl UdsClient {
                     let pending = connection.receive(ecu).await;
                     connection.set_request_timeout(previous);
                     response = pending?;
+                }
+                // A reply to some other service (a late answer, or a keepalive
+                // rejection) is not this request's result. Keep waiting.
+                Err(UdsError::NegativeResponse { sid, .. } | UdsError::ServiceMismatch { actual: sid, .. })
+                    if sid != expected_sid && stray_count < MAX_STRAY_RESPONSES =>
+                {
+                    stray_count += 1;
+                    tracing::warn!(
+                        target: "wire",
+                        %ecu,
+                        expected = format!("0x{expected_sid:02X}"),
+                        response = %slt_transport::policy::hex(&response),
+                        "skipping a reply to a different service"
+                    );
+                    response = connection.receive(ecu).await?;
                 }
                 Err(other) => return Err(other),
             }
@@ -247,7 +238,10 @@ impl UdsClient {
     /// Without this the session lapses after roughly 5 seconds and the ECU drops
     /// every active actuation, so any effect longer than that needs it running.
     pub fn start_keepalive(&self, ecu: EcuAddress) {
-        self.stop_keepalive();
+        let mut running = self.keepalive.lock().expect("keepalive lock");
+        if running.iter().any(|item| item.ecu == ecu) {
+            return;
+        }
         let connection = Arc::clone(&self.connection);
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
@@ -264,15 +258,23 @@ impl UdsClient {
                 }
             }
         });
-        *self.keepalive.lock().expect("keepalive lock") = Some(KeepaliveHandle { handle });
+        running.push(KeepaliveHandle { ecu, handle });
+    }
+
+    /// Stops the keepalive for one module, letting its session lapse.
+    pub fn stop_keepalive_for(&self, ecu: EcuAddress) {
+        self.keepalive
+            .lock()
+            .expect("keepalive lock")
+            .retain(|item| item.ecu != ecu);
     }
 
     pub fn stop_keepalive(&self) {
-        self.keepalive.lock().expect("keepalive lock").take();
+        self.keepalive.lock().expect("keepalive lock").clear();
     }
 
     pub fn keepalive_running(&self) -> bool {
-        self.keepalive.lock().expect("keepalive lock").is_some()
+        !self.keepalive.lock().expect("keepalive lock").is_empty()
     }
 
     /// Reads one data identifier.
@@ -319,21 +321,6 @@ impl UdsClient {
         self.io_control(ecu, id, IoControl::ReturnControlToEcu, &[])
             .await?;
         Ok(())
-    }
-
-    /// Invokes `RoutineControl`.
-    pub async fn routine_control(
-        &self,
-        ecu: EcuAddress,
-        id: u16,
-        control: RoutineControl,
-        values: &[u8],
-    ) -> Result<Vec<u8>> {
-        let [hi, lo] = id.to_be_bytes();
-        let mut payload = Vec::with_capacity(4 + values.len());
-        payload.extend_from_slice(&[sid::ROUTINE_CONTROL, control.as_byte(), hi, lo]);
-        payload.extend_from_slice(values);
-        self.request(ecu, &payload).await
     }
 
     /// Reads stored trouble codes.
@@ -573,47 +560,26 @@ mod tests {
     }
 
     #[test]
-    fn guard_blocks_programming_session() {
+    fn guard_follows_the_transport_policy() {
         let guard = SafetyGuard::default();
-        let err = guard.check(FEM, &[0x10, 0x02]).unwrap_err();
-        assert!(matches!(err, UdsError::Blocked(_)));
-        // The extended session we actually need is allowed.
-        assert!(guard.check(FEM, &[0x10, 0x03]).is_ok());
-    }
-
-    #[test]
-    fn guard_blocks_persistent_writes() {
-        let guard = SafetyGuard::default();
-        assert!(guard.check(FEM, &[0x2E, 0x30, 0x61, 0x01]).is_err());
-    }
-
-    #[test]
-    fn guard_blocks_ecu_reset() {
-        let guard = SafetyGuard::default();
+        // Flashing and mode changes.
+        assert!(guard.check(FEM, &[0x10, 0x02]).is_err());
+        assert!(guard.check(FEM, &[0x10, 0x82]).is_err());
+        assert!(guard.check(FEM, &[0x31, 0x01, 0x0F, 0x0C, 0x03]).is_err());
         assert!(guard.check(FEM, &[0x11, 0x01]).is_err());
-    }
-
-    #[test]
-    fn guard_blocks_requests_to_the_engine_module() {
-        let guard = SafetyGuard::default();
-        let err = guard
-            .check(slt_transport::ecu::DME, &[0x22, 0xF1, 0x90])
-            .unwrap_err();
-        assert!(matches!(err, UdsError::Blocked(_)));
-    }
-
-    #[test]
-    fn guard_allows_actuation_and_reads() {
-        let guard = SafetyGuard::default();
-        assert!(guard.check(FEM, &[0x2F, 0xD0, 0x00, 0x03, 0x01]).is_ok());
-        assert!(guard.check(FEM, &[0x31, 0x01, 0xA0, 0x01]).is_ok());
+        // Writes other than the allowlisted lighting shapes.
+        assert!(guard.check(FEM, &[0x2E, 0x30, 0x61, 0x01]).is_err());
+        assert!(guard.check(FEM, &[0x2E, 0xD5, 0x42, 0x00, 0x05, 0x00, 0x14]).is_ok());
+        // The engine module.
+        assert!(matches!(
+            guard.check(slt_transport::ecu::DME, &[0x22, 0xF1, 0x90]),
+            Err(UdsError::Blocked(_))
+        ));
+        // Reads and the extended session.
+        assert!(guard.check(FEM, &[0x10, 0x03]).is_ok());
         assert!(guard.check(FEM, &[0x22, 0xF1, 0x90]).is_ok());
         assert!(guard.check(FEM, &[0x19, 0x02, 0xFF]).is_ok());
-    }
-
-    #[test]
-    fn guard_rejects_an_empty_request() {
-        assert!(SafetyGuard::default().check(FEM, &[]).is_err());
+        assert!(guard.check(FEM, &[]).is_err());
     }
 
     #[test]

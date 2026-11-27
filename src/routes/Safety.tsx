@@ -10,6 +10,7 @@
 import { useState } from "react";
 
 import * as api from "../api";
+import { CLEAR_CODES_REQUEST, useConfirm } from "../components/ConfirmDialog";
 import { useStore } from "../store";
 
 /** BMW's per-lamp short-circuit shutdown limit. */
@@ -49,6 +50,7 @@ export function Safety() {
   const setError = useStore((s) => s.setError);
   const connected = useStore((s) => s.status?.connected ?? false);
   const [busy, setBusy] = useState<"preflight" | "clear" | null>(null);
+  const [confirmDialog, ask] = useConfirm();
 
   async function run() {
     setBusy("preflight");
@@ -57,6 +59,7 @@ export function Safety() {
   }
 
   async function clearCodes() {
+    if (!(await ask(CLEAR_CODES_REQUEST))) return;
     setBusy("clear");
     try {
       await api.clearDtcs();
@@ -73,6 +76,7 @@ export function Safety() {
 
   return (
     <div className="mx-auto max-w-4xl space-y-4">
+      {confirmDialog}
       <div className="card p-4">
         <div className="mb-2 flex flex-wrap items-center gap-3">
           <h2 className="flex-1 text-base font-bold">Preflight check</h2>
@@ -80,7 +84,7 @@ export function Safety() {
             className="btn btn-ghost"
             disabled={!connected || busy !== null}
             onClick={() => void clearCodes()}
-            title="Clears stored fault codes on the body controller"
+            title="Clears stored fault codes on the front and rear electronics modules"
           >
             {busy === "clear" ? "Clearing" : "Clear codes"}
           </button>
@@ -158,7 +162,12 @@ export function Safety() {
               cycle in which it detects a fault. At {SHORT_CIRCUIT_LIMIT} the output
               is disabled permanently.
             </p>
-            {preflight.degraded_lamps.length === 0 ? (
+            {!preflight.counters_read ? (
+              <p className="text-sm" style={{ color: "var(--color-amber-glow)" }}>
+                Not available: this car's counters could not be read, so outputs with
+                earlier faults cannot be excluded.
+              </p>
+            ) : preflight.degraded_lamps.length === 0 ? (
               <p className="text-sm text-[var(--color-safe)]">
                 Every output the car reported reads zero.
               </p>
@@ -200,7 +209,7 @@ export function Safety() {
                   className="btn btn-ghost"
                   disabled={!connected || busy !== null}
                   onClick={() => void clearCodes()}
-                  title="Clears stored fault codes on the body controller"
+                  title="Clears stored fault codes on the front and rear electronics modules"
                 >
                   {busy === "clear" ? "Clearing" : "Clear codes"}
                 </button>
@@ -230,18 +239,18 @@ export function Safety() {
         </h3>
         <ul className="space-y-1.5">
           <li>
-            No persistent changes. Everything runs through short-term actuation, so
-            losing the connection reverts the car automatically.
+            Only a fixed list of lighting requests can be sent. Everything else,
+            including every routine, mode change, coding, flashing and security
+            request, is refused before it reaches the wire and logged.
           </li>
           <li>
-            No coding, no flashing, and no programming session. Those requests are
-            refused before they reach the wire.
+            Brake, turn, reverse and hazard lamps are only lit as timed functions
+            of at most two seconds, which the car switches off itself.
           </li>
           <li>Nothing is ever sent to the engine control module.</li>
           <li>
-            Some cars refuse light control while moving or with the engine
-            running. Strobes still tries; if the body module rejects a request,
-            the reason is shown in the banner.
+            Use it parked. Every request and reply is written to the wire log so
+            there is a record of what reached the car.
           </li>
         </ul>
       </div>

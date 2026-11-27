@@ -8,14 +8,11 @@ adding support for a chassis means writing a TOML file rather than changing code
 
 | Catalog | Transport | Notes |
 |---------|-----------|-------|
-| `f-series.toml` | HSFZ (BMW ENET) | Template, unverified identifiers |
-| `g-series.toml` | DoIP (BMW ENET) | Template, unverified identifiers |
+| `f-series.toml` | HSFZ (BMW ENET) | FEM outputs, FEM lamp functions, decorative REM outputs |
+| `g-series.toml` | DoIP (BMW ENET) | Unsupported: G-series connections are read-only |
 | `simulator.toml` | HSFZ | Fully verified against the built-in mock |
-| `zn8.toml` | ISO-TP (CAN) | Research spike for GR86/BRZ (ISO-TP over OBD-II) |
 
-BMW chassis still share one lamp numbering table. ZN8 uses separate `ZN8_*`
-codes; the ISO-TP SocketCAN backend is not wired yet, so connecting with the
-ZN8 catalog will fail until that lands.
+BMW chassis still share one lamp numbering table. 
 
 ## Why the shipped catalogs are incomplete
 
@@ -28,7 +25,19 @@ the `SG_Funktionen` table inside proprietary SGBD `.PRG` files shipped with ISTA
 and E-Sys. It is BMW copyright and cannot be redistributed, so Strobes ships
 none of it. `f-series.toml` and `g-series.toml` are templates with placeholder
 identifiers and `verified = false`, and the safety supervisor refuses to transmit
-an unverified action unless you explicitly turn on research mode.
+an unverified action. There is no override.
+
+## The catalog cannot widen what is sent
+
+Every request passes the allowlist in `src-tauri/crates/slt-transport/src/policy.rs`
+before it reaches the car. A catalog only maps lamps onto requests that list
+already allows. RoutineControl (`0x31`) actions are rejected at load time.
+
+**Never find identifiers by trying requests on a car.** A probe script that
+started guessed routines once put an F30's body module into flash energy mode
+(`31 01 0F 0C 03`), and the car would not start until it was reflashed.
+Identifiers must come from BMW's job files or captured traffic, and the policy
+has to be extended in code, with tests, to match.
 
 `simulator.toml` is the exception: it is fully verified because its identifier is
 one the built-in simulator invents. Use it to explore the whole application
@@ -42,12 +51,15 @@ section 6. In brief, and note that steps 1 to 3 need no connection to the car:
 1. Open the SGBD for your chassis in Tool32 (`FEM_20.PRG` for F-series,
    `BDC_G05.PRG` or `BDC_G11.PRG` for G-series).
 2. Open the `SG_Funktionen` table from the Tabellen-Info window.
-3. Find rows whose `INFO` mentions lighting and whose `SERVICE` is `2F` or `31`.
+3. Find rows whose `INFO` mentions lighting and whose `SERVICE` is `2F` or `2E`.
+   Ignore `31` (routine) rows: Strobes will not send routines.
    The `ID` column is the identifier you need.
 4. Copy the `ARG_TABELLE` parameter definitions into `[[action.param]]` blocks,
    preserving `DATENTYP`, `L/H`, `MUL`, `DIV` and `ADD`. These matter: a value is
    not always a raw byte.
-5. Confirm on your own car, then set `verified = true`.
+5. Add the exact request shapes to `policy.rs`, with tests, before anything can
+   be sent. Set `verified = true` only for identifiers taken from BMW's files or
+   a capture of BMW's own tools, never from trial and error on a car.
 
 If reading the table is not an option, capture instead: HSFZ and DoIP are
 plaintext TCP, so running a lighting `steuern_*` job in Tool32 with Wireshark
@@ -74,11 +86,11 @@ address = 0x40              # diagnostic address
 [[action]]
 id = "lamp.set"             # "lamp.set" is required for lamp control
 ecu = "FEM_BODY"
-service = 0x2F              # 0x2F (IOControl) or 0x31 (RoutineControl)
-identifier = 0xD000         # the DID or RID
+service = 0x2F              # 0x2F (IOControl) or 0x2E (WriteDataByIdentifier)
+identifier = 0xD000         # the DID
 session = 0x03              # extended session
-control_actuate = 0x03      # STA for 0x2F, STR for 0x31
-control_release = 0x00      # RCTECU for 0x2F, STPR for 0x31
+control_actuate = 0x03      # STA for 0x2F
+control_release = 0x00      # RCTECU for 0x2F
 min_dwell_ms = 40           # minimum time between changes to one lamp
 verified = false
 
@@ -112,7 +124,7 @@ The two services lay their bytes out differently, and Strobes builds each
 correctly from `service`:
 
 - `0x2F`: `2F <identifier_hi> <identifier_lo> <control> <params...>`
-- `0x31`: `31 <control> <identifier_hi> <identifier_lo> <params...>`
+- `0x2E`: `2E <identifier_hi> <identifier_lo> <params...>`
 
 ## Contributing
 

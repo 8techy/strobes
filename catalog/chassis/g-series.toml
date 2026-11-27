@@ -1,15 +1,18 @@
 # TEMPLATE — BMW G-series (G01-G80) and U-series, DoIP over ENET.
 #
-# As with the F-series template, every identifier is a PLACEHOLDER and every
-# action is verified = false. Fill them in from BDC_G05.PRG or BDC_G11.PRG using
-# the procedure in docs/protocol-research.md section 6.
+# UNSUPPORTED. Every identifier is a PLACEHOLDER and every action is
+# verified = false. Strobes connects to G-series cars read-only (see
+# slt-transport/src/policy.rs), so nothing below can be sent. Do not guess
+# identifiers on a car: a guessed request once left an F30 unable to start.
+# Real identifiers have to come from BMW's own job files (BDC_G05.PRG or
+# BDC_G11.PRG), and the transport policy has to be extended in code to match.
 #
 # G-series differs from F-series in two ways that matter here:
 #   - The transport is DoIP (TCP 13400) rather than HSFZ (TCP 6801), and DoIP
 #     requires a routing activation handshake. Strobes handles that when the
 #     transport is set to "doip" below.
-#   - The BDC covers rear lighting too, so the rear lamps are available here
-#     where the F-series template omits them.
+#   - The BDC covers rear lighting as well as the front, so one lamp.set action
+#     owns every output.
 
 schema_version = 1
 
@@ -17,7 +20,7 @@ schema_version = 1
 id = "G2x"
 name = "BMW G-series (G01-G80)"
 transport = "doip"
-notes = "TEMPLATE: identifiers are placeholders. Fill them in from BDC_G05.PRG or BDC_G11.PRG."
+notes = "UNSUPPORTED: no confirmed lighting protocol. Connections to G-series cars are read-only, so lamp control is refused."
 
 [[ecu]]
 name = "BDC_BODY"
@@ -77,8 +80,7 @@ info = "PLACEHOLDER. Short-circuit counter DID. Tool32 job: _steuern_licht_kurzs
   datatype = "char"
   info = "LAMPNR to query"
 
-# The G-series BDC covers rear lighting, so the rear lamps and the light carpet
-# channels are available in addition to everything the F-series has.
+# Every BMW exterior and accent output. The BDC owns front and rear lighting.
 [lamps]
 available = [
   "AL_L", "AL_R",
@@ -89,6 +91,7 @@ available = [
   "NSW_L", "NSW_R",
   "FRA_V_L", "FRA_V_R",
   "FRA_Z_L", "FRA_Z_R",
+  "BIX_L", "BIX_R",
   "SL_L", "SL_R", "SL_2_L", "SL_2_R",
   "BL_L", "BL_R", "BL_M",
   "BFD_L", "BFD_R",
@@ -102,5 +105,5 @@ available = [
   "TMS_SML_L", "TMS_SML_R",
   "TMS_DESIGN_L", "TMS_DESIGN_R",
   "LC_R0", "LC_R1", "LC_R2", "LC_R3",
-  "PDC_LED", "HDC_LED", "MSA_LED", "SST_LED",
+  "PDC_LED", "HDC_LED", "SPECIAL_FUNCTION_1_LED", "MSA_LED", "SST_LED",
 ]

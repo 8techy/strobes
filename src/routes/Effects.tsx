@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 
 import * as api from "../api";
 import { BeatDetector } from "../audio/beat";
+import { useConfirm } from "../components/ConfirmDialog";
 import { LampGrid } from "../components/LampGrid";
 import { useStore } from "../store";
 import type { Effect } from "../types";
@@ -178,20 +179,67 @@ export function Effects() {
   const catalogId = useStore((s) => s.status?.catalogId ?? null);
   const catalogVerified = useStore((s) => s.status?.catalogVerified ?? false);
   const preflight = useStore((s) => s.preflight);
+  const runPreflight = useStore((s) => s.runPreflight);
   const setError = useStore((s) => s.setError);
   const refreshEngine = useStore((s) => s.refreshEngine);
-  const setResearchMode = useStore((s) => s.setResearchMode);
+  const confirmSignals = useStore((s) => s.confirmSignals);
+  const [preparing, setPreparing] = useState(false);
+  const [confirmDialog, ask] = useConfirm();
 
   useEffect(() => {
     void loadEffects();
     void loadLamps();
   }, [loadEffects, loadLamps]);
 
+  async function prepare() {
+    setPreparing(true);
+    try {
+      await runPreflight();
+      await refreshEngine();
+    } finally {
+      setPreparing(false);
+    }
+  }
+
   async function run(effect: Effect) {
     try {
       if (engine?.effectId === effect.id && engine.running) {
         await api.stopEffect();
       } else {
+        if (preflight?.passed !== true) {
+          await prepare();
+          if (useStore.getState().preflight?.passed !== true) {
+            return;
+          }
+        }
+        const signals = lamps.filter(
+          (lamp) =>
+            lamp.safetyCritical &&
+            effect.steps.some((step) => step.commands.some((c) => c.lamp === lamp.id)),
+        );
+        if (signals.length > 0 && !useStore.getState().signalsConfirmed) {
+          const yes = await ask({
+            title: "Drive signal lamps?",
+            body: (
+              <>
+                <p>
+                  This effect flashes{" "}
+                  {signals.map((lamp) => lamp.name.replace(" (function)", "")).join(", ")}.
+                  Other drivers read these as real signals.
+                </p>
+                <p>
+                  Only do this parked, off the road. Strobes lights them for at most two
+                  seconds at a time and the car switches them off itself.
+                </p>
+              </>
+            ),
+            confirmLabel: "I'm parked, allow it",
+            danger: true,
+          });
+          if (!yes) return;
+          await confirmSignals();
+          if (!useStore.getState().signalsConfirmed) return;
+        }
         await api.startEffect(effect);
       }
       await refreshEngine();
@@ -212,46 +260,46 @@ export function Effects() {
     );
   }
 
-  const researchMode = engine?.researchMode ?? false;
-  const needsResearch = !catalogVerified && !researchMode;
   const needsPreflight = preflight?.passed !== true;
-  const blockReason = needsPreflight
-    ? "Run the preflight check on the Safety screen before starting an effect."
-    : needsResearch
-      ? "This catalog is unverified. Turn on research mode to send it."
+  const preflightFailed = preflight != null && !preflight.passed;
+  const blockReason = !catalogVerified
+    ? "This catalog has placeholder identifiers, so lamp control is unavailable for this car."
+    : preflightFailed
+      ? "The preflight check found problems. See the Safety screen."
       : null;
 
   return (
     <div className="mx-auto grid max-w-6xl gap-4 lg:grid-cols-[1fr_22rem]">
+      {confirmDialog}
       <div className="space-y-4">
         {needsPreflight && (
-          <div
-            className="card p-3 text-sm"
-            style={{ borderColor: "var(--color-amber-glow)" }}
-          >
-            Run the preflight check on the Safety screen before starting an effect.
-            {preflight && !preflight.passed && preflight.blockers.length > 0
-              ? ` ${preflight.blockers[0]}`
-              : ""}
-          </div>
-        )}
-
-        {!catalogVerified && (
           <div
             className="card flex flex-wrap items-center gap-3 p-3 text-sm"
             style={{ borderColor: "var(--color-amber-glow)" }}
           >
             <p className="flex-1 text-[var(--color-ink-300)]">
-              This catalog still has placeholder identifiers, so effects are held
-              back. Research mode sends them anyway. The module will reject an
-              identifier it does not know.
+              Effects need a preflight check first.
+              {preflight && !preflight.passed && preflight.blockers.length > 0
+                ? ` ${preflight.blockers[0]}`
+                : " Run will do that automatically, or start it here."}
             </p>
             <button
-              className={researchMode ? "btn btn-danger" : "btn btn-ghost"}
-              onClick={() => void setResearchMode(!researchMode)}
+              className="btn btn-primary"
+              disabled={preparing}
+              onClick={() => void prepare()}
             >
-              {researchMode ? "Research mode on" : "Enable research mode"}
+              {preparing ? "Checking" : "Prepare effects"}
             </button>
+          </div>
+        )}
+
+        {!catalogVerified && (
+          <div
+            className="card p-3 text-sm text-[var(--color-ink-300)]"
+            style={{ borderColor: "var(--color-amber-glow)" }}
+          >
+            This catalog has placeholder identifiers, so Strobes will not send any
+            lamp commands to this car. There is no override.
           </div>
         )}
 

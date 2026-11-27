@@ -5,10 +5,14 @@ edition = "2021"
 description = "HSFZ, DoIP, and ISO-TP diagnostic transports"
 
 [dependencies]
+if-addrs = "0.13"
 serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+ipconfig = "0.3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

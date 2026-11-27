@@ -38,32 +38,53 @@ pub async fn discover(timeout: Duration) -> Result<Vec<DiscoveredVehicle>> {
         tokio::join!(discover_doip(timeout), discover_hsfz(timeout));
 
     let mut found = Vec::new();
+    let mut failures = Vec::new();
     match doip_result {
         Ok(mut v) => found.append(&mut v),
-        Err(e) => tracing::warn!(error = %e, "DoIP discovery failed"),
+        Err(e) => {
+            tracing::warn!(error = %e, "DoIP discovery failed");
+            failures.push(e);
+        }
     }
     match hsfz_result {
         Ok(mut v) => found.append(&mut v),
-        Err(e) => tracing::warn!(error = %e, "HSFZ discovery failed"),
+        Err(e) => {
+            tracing::warn!(error = %e, "HSFZ discovery failed");
+            failures.push(e);
+        }
     }
 
     // A gateway that answers both protocols would otherwise appear twice.
     found.dedup_by(|a, b| a.ip == b.ip && a.protocol == b.protocol);
+    if found.is_empty() && failures.len() == 2 {
+        return Err(failures.remove(0));
+    }
     Ok(found)
 }
 
-/// Sends an ISO 13400 vehicle identification request to the broadcast address.
+/// Sends an ISO 13400 vehicle identification request on every local adapter.
 pub async fn discover_doip(timeout: Duration) -> Result<Vec<DiscoveredVehicle>> {
-    let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
+    listen_on_each(timeout, discover_doip_on).await
+}
+
+async fn discover_doip_on(
+    local: Ipv4Addr,
+    destination: Ipv4Addr,
+    timeout: Duration,
+) -> Result<Vec<DiscoveredVehicle>> {
+    let socket = UdpSocket::bind(SocketAddr::from((local, 0))).await?;
     socket.set_broadcast(true)?;
 
-    let request = doip::Message::vehicle_ident_request().encode();
-    socket
-        .send_to(
-            &request,
-            SocketAddr::from((Ipv4Addr::BROADCAST, doip::PORT)),
-        )
-        .await?;
+    let request = doip::Message::vehicle_ident_request();
+    // Cars answer either protocol version. Sending both costs one extra datagram.
+    for version in [0x02u8, 0x03] {
+        socket
+            .send_to(
+                &request.encode_with(version),
+                SocketAddr::from((destination, doip::PORT)),
+            )
+            .await?;
+    }
 
     let mut found = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
@@ -91,9 +112,17 @@ pub async fn discover_doip(timeout: Duration) -> Result<Vec<DiscoveredVehicle>> 
     Ok(found)
 }
 
-/// Sends an HSFZ identification request to the broadcast address.
+/// Sends an HSFZ identification request on every local adapter.
 pub async fn discover_hsfz(timeout: Duration) -> Result<Vec<DiscoveredVehicle>> {
-    let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
+    listen_on_each(timeout, discover_hsfz_on).await
+}
+
+async fn discover_hsfz_on(
+    local: Ipv4Addr,
+    destination: Ipv4Addr,
+    timeout: Duration,
+) -> Result<Vec<DiscoveredVehicle>> {
+    let socket = UdpSocket::bind(SocketAddr::from((local, 0))).await?;
     socket.set_broadcast(true)?;
 
     // A zero-length identification frame asks the gateway to identify itself.
@@ -106,7 +135,7 @@ pub async fn discover_hsfz(timeout: Duration) -> Result<Vec<DiscoveredVehicle>> 
     socket
         .send_to(
             &request,
-            SocketAddr::from((Ipv4Addr::BROADCAST, hsfz::CONTROL_PORT)),
+            SocketAddr::from((destination, hsfz::CONTROL_PORT)),
         )
         .await?;
 
@@ -138,18 +167,84 @@ pub async fn discover_hsfz(timeout: Duration) -> Result<Vec<DiscoveredVehicle>> 
     Ok(found)
 }
 
+/// Asks every adapter at once. An adapter that cannot broadcast is skipped
+/// unless every adapter failed, in which case that error is returned.
+async fn listen_on_each<F, Fut>(timeout: Duration, discover_on: F) -> Result<Vec<DiscoveredVehicle>>
+where
+    F: Fn(Ipv4Addr, Ipv4Addr, Duration) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Vec<DiscoveredVehicle>>> + Send + 'static,
+{
+    let targets = broadcast_targets();
+    let mut tasks = Vec::with_capacity(targets.len());
+    for (local, destination) in targets {
+        tasks.push(tokio::spawn(discover_on(local, destination, timeout)));
+    }
+
+    let mut found = Vec::new();
+    let mut saw_ok = false;
+    let mut last_err = None;
+    for task in tasks {
+        match task.await {
+            Ok(Ok(mut vehicles)) => {
+                saw_ok = true;
+                found.append(&mut vehicles);
+            }
+            Ok(Err(err)) => last_err = Some(err),
+            Err(err) => tracing::warn!(error = %err, "discovery task stopped"),
+        }
+    }
+    if !saw_ok {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    Ok(found)
+}
+
+/// `(local address, broadcast destination)` pairs.
+///
+/// Each real adapter is asked on its own subnet broadcast. Windows often
+/// refuses or silently drops traffic when a link-local ENET adapter is missing
+/// from the NIC list, so the IPv4 link-local directed broadcast and the limited
+/// broadcast are always included from `0.0.0.0` as well.
+fn broadcast_targets() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut targets = Vec::new();
+    for nic in crate::nic::ipv4_nics() {
+        let directed = nic.broadcast_addr();
+        targets.push((nic.ip, directed));
+        targets.push((Ipv4Addr::UNSPECIFIED, directed));
+    }
+    targets.push((
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::new(169, 254, 255, 255),
+    ));
+    targets.push((Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST));
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
 /// Pulls a VIN out of an HSFZ identification payload.
 ///
-/// Gateway firmware varies in what it appends after the VIN, so rather than
-/// assuming a fixed layout this takes the leading run of VIN-legal characters
-/// and only accepts it at the standard 17-character length.
+/// BMW gateways often pack `BMWVIN` then the 17-character VIN after other
+/// ASCII fields. Older firmware may put the VIN first. Either form is accepted.
 fn extract_vin(payload: &[u8]) -> Option<String> {
     let text: String = payload
         .iter()
-        .take_while(|b| b.is_ascii_alphanumeric())
         .map(|&b| b as char)
+        .filter(|c| c.is_ascii())
         .collect();
-    (text.len() == 17).then_some(text)
+    if let Some(pos) = text.find("BMWVIN") {
+        let vin = text.get(pos + 6..pos + 23)?;
+        if vin.len() == 17 && vin.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Some(vin.to_string());
+        }
+    }
+    let leading: String = text
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    (leading.len() == 17).then_some(leading)
 }
 
 #[cfg(test)]
@@ -168,6 +263,15 @@ mod tests {
     fn stops_at_a_non_alphanumeric_byte() {
         assert_eq!(
             extract_vin(b"WBA8E9G51GNT12345\0\xde\xad"),
+            Some("WBA8E9G51GNT12345".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_vin_after_bmw_marker() {
+        let payload = b"DIAGADR10BMWMAC0000000000AABMWVINWBA8E9G51GNT12345";
+        assert_eq!(
+            extract_vin(payload),
             Some("WBA8E9G51GNT12345".to_string())
         );
     }

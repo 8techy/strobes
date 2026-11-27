@@ -61,7 +61,7 @@ function ConnectConfirm({
             : "Make sure your ENET cable or Bluetooth adapter is plugged in and linked to the car before you continue."}
         </p>
         <p className="mb-4 text-sm leading-relaxed text-[var(--color-ink-400)]">
-          Ignition on. Target{" "}
+          Parked, ignition on, with a battery charger if you can. Target{" "}
           <span className="mono text-[var(--color-ink-300)]">{pending.host}</span>
           {pending.port != null ? `:${pending.port}` : ""} over{" "}
           {pending.protocol.toUpperCase()}.
@@ -139,8 +139,24 @@ export function Connect() {
     }
 
     const catalog = catalogForProtocol(available, target.protocol);
-    if (catalog && status?.catalogId !== catalog.chassisId) {
+    if (!catalog) {
+      setError(
+        available.length === 0
+          ? "No chassis catalogs found. Check that catalog/chassis is next to the app."
+          : `No ${target.protocol.toUpperCase()} chassis catalog is available.`,
+      );
+      return;
+    }
+
+    if (status?.catalogId !== catalog.chassisId) {
       await chooseCatalog(catalog.path);
+      if (useStore.getState().status?.catalogId !== catalog.chassisId) {
+        setError(
+          useStore.getState().error ??
+            `Could not load the ${catalog.chassisId} catalog.`,
+        );
+        return;
+      }
     }
 
     await connect(target.protocol, target.host, target.port);
@@ -217,7 +233,7 @@ export function Connect() {
             <input
               className="input min-w-0 flex-1"
               placeholder={
-                protocol === "isotp" ? "loopback" : "169.254.87.130"
+                protocol === "isotp" ? "loopback" : "scan or enter gateway IP"
               }
               value={host}
               onChange={(e) => setHost(e.target.value)}

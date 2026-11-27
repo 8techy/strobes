@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 
 import { useStore } from "../store";
 import * as api from "../api";
+import { CLEAR_CODES_REQUEST, useConfirm } from "../components/ConfirmDialog";
 
 function EcuTable() {
   const ecus = useStore((s) => s.ecus);
@@ -78,8 +79,10 @@ function DtcPanel() {
   const setError = useStore((s) => s.setError);
   const connected = useStore((s) => s.status?.connected ?? false);
   const [busy, setBusy] = useState(false);
+  const [confirmDialog, ask] = useConfirm();
 
   async function clear() {
+    if (!(await ask(CLEAR_CODES_REQUEST))) return;
     setBusy(true);
     try {
       await api.clearDtcs();
@@ -93,6 +96,7 @@ function DtcPanel() {
 
   return (
     <div className="card p-4">
+      {confirmDialog}
       <div className="mb-3 flex items-center gap-3">
         <h2 className="flex-1 text-base font-bold">Fault codes</h2>
         <button
@@ -104,9 +108,9 @@ function DtcPanel() {
         </button>
         <button
           className="btn btn-ghost"
-          disabled={!connected || busy || dtcs.length === 0}
+          disabled={!connected || busy}
           onClick={() => void clear()}
-          title="Clears stored codes on the body controller"
+          title="Clears stored codes on the front and rear electronics modules"
         >
           Clear
         </button>

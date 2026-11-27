@@ -6,6 +6,10 @@ node_modules/
 # Tests
 tests/
 
+# Probe scripts that talk to a live car. Kept out of the repo: one such script
+# put an F30's body module into flash mode. Delete them locally too.
+src-tauri/crates/slt-transport/examples/
+
 # Build output
 dist/
 src-tauri/target/

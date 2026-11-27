@@ -22,6 +22,8 @@ pub enum LampGroup {
     Rear,
     Interior,
     Indicator2,
+    /// FEM lamp functions: timed, and switched off by the module itself.
+    Function,
 }
 
 impl LampGroup {
@@ -33,6 +35,7 @@ impl LampGroup {
             Self::Rear => "Rear lights",
             Self::Interior => "Interior and accent",
             Self::Indicator2 => "Dashboard indicators",
+            Self::Function => "Lamp functions (self-expiring)",
         }
     }
 }
@@ -155,7 +158,38 @@ lamps![
     (0x91, "ZN8_REVERSE_L", "GR86/BRZ reverse, left", Rear, true, false),
     (0x92, "ZN8_REVERSE_R", "GR86/BRZ reverse, right", Rear, true, false),
     (0x93, "ZN8_PLATE", "GR86/BRZ license plate", Rear, false, true),
+
+    // BMW FEM lamp functions (DID D542, job LEUCHTEN_FUNKTION). Each lights a
+    // group of lamps for a set time, after which the FEM switches it off. The
+    // id is FUNCTION_BASE + the function code. This is the only way Strobes
+    // drives brake, turn, reverse and hazard lamps: nothing is left held.
+    (0xA1, "FN_POSITION", "Position lights (function)", Function, false, false),
+    (0xA3, "FN_LOW_BEAM", "Low beams (function)", Function, false, false),
+    (0xA4, "FN_DRL", "DRLs (function)", Function, false, false),
+    (0xA5, "FN_HIGH_BEAM", "High beams (function)", Function, false, false),
+    (0xA6, "FN_TURN_L", "Left turn signals (function)", Function, true, false),
+    (0xA7, "FN_TURN_R", "Right turn signals (function)", Function, true, false),
+    (0xA8, "FN_FRONT_FOG", "Front fogs (function)", Function, false, false),
+    (0xA9, "FN_CORNER_L", "Cornering light, left (function)", Function, false, false),
+    (0xAA, "FN_CORNER_R", "Cornering light, right (function)", Function, false, false),
+    (0xAC, "FN_BRAKE", "Brake lights (function)", Function, true, false),
+    (0xAE, "FN_REAR_FOG", "Rear fogs (function)", Function, false, false),
+    (0xAF, "FN_REVERSE", "Reverse lights (function)", Function, true, false),
+    (0xB0, "FN_PARKING_L", "Parking light, left (function)", Function, false, false),
+    (0xB1, "FN_PARKING_R", "Parking light, right (function)", Function, false, false),
+    (0xB2, "FN_HAZARD", "Hazard lights (function)", Function, true, false),
+    (0xB3, "FN_INTERIOR", "Interior lights (function)", Function, false, false),
 ];
+
+/// Lamp-function ids are this plus the FEM function code.
+pub const FUNCTION_BASE: u8 = 0xA0;
+
+/// The FEM function code for a lamp-function id.
+pub fn function_code(id: u8) -> Option<u8> {
+    by_id(id)
+        .filter(|lamp| lamp.group == LampGroup::Function)
+        .map(|_| id - FUNCTION_BASE)
+}
 
 /// Applies an operation to every lamp the module supports.
 pub const ALL_LAMPS: u8 = 0xFE;
@@ -248,6 +282,16 @@ mod tests {
     fn decorative_outputs_are_featured() {
         for code in ["TFL_L", "TMS_LEUCHTRING_L", "TMS_DESIGN_R", "POL_L", "SL_L", "NSW_L"] {
             assert!(by_code(code).unwrap().featured, "{code} should be featured");
+        }
+    }
+
+    #[test]
+    fn lamp_functions_map_to_fem_codes() {
+        assert_eq!(function_code(by_code("FN_BRAKE").unwrap().id), Some(0x0C));
+        assert_eq!(function_code(by_code("FN_HAZARD").unwrap().id), Some(0x12));
+        assert_eq!(function_code(0x30), None);
+        for code in ["FN_BRAKE", "FN_TURN_L", "FN_TURN_R", "FN_REVERSE", "FN_HAZARD"] {
+            assert!(by_code(code).unwrap().safety_critical, "{code}");
         }
     }
 

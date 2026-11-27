@@ -216,12 +216,9 @@ impl HsfzConnection {
     /// immediately usable.
     pub async fn connect(ip: IpAddr, port: u16, timeout: Duration) -> Result<Self> {
         let addr = SocketAddr::new(ip, port);
-        let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| TransportError::Timeout(timeout))??;
-        // Diagnostic traffic is small and latency-sensitive; Nagle would batch
-        // our requests and add tens of milliseconds to effect steps.
-        stream.set_nodelay(true)?;
+        // Nagle is disabled inside `connect_tcp`. Diagnostic steps are a few
+        // bytes, and batching them would add tens of milliseconds.
+        let stream = crate::nic::connect_tcp(addr, timeout).await?;
         Ok(Self {
             stream,
             tester: TESTER_ADDRESS,
@@ -243,8 +240,42 @@ impl HsfzConnection {
     /// Transparently absorbs the gateway acknowledgement frame that precedes
     /// every real response, and surfaces error control words as typed errors.
     pub async fn request(&mut self, target: u8, payload: &[u8]) -> Result<Vec<u8>> {
+        self.drain_stale().await?;
         self.send(target, payload).await?;
         self.receive(target).await
+    }
+
+    /// Throws away replies to earlier requests before a new one is sent.
+    ///
+    /// A module that answered late (after a timeout, or after a
+    /// `responsePending` the caller stopped waiting for) would otherwise have
+    /// its answer read as the reply to the next request.
+    async fn drain_stale(&mut self) -> Result<()> {
+        loop {
+            let mut chunk = [0u8; 2048];
+            match self.stream.try_read(&mut chunk) {
+                Ok(0) => return Err(TransportError::Closed),
+                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        while let Some((frame, consumed)) = decode_frame(&self.buffer)? {
+            self.buffer.drain(..consumed);
+            if frame.control == ControlWord::AliveCheck {
+                self.send_alive_response().await?;
+                continue;
+            }
+            if frame.control == ControlWord::Diagnostic {
+                tracing::warn!(
+                    target: "wire",
+                    addresses = ?frame.addresses,
+                    payload = %crate::policy::hex(&frame.payload),
+                    "discarding a late reply to an earlier request"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Sends a diagnostic frame without waiting for a response.
@@ -275,30 +306,26 @@ impl HsfzConnection {
                     continue;
                 }
                 ControlWord::Diagnostic => {
-                    // On the response the addresses are swapped: the ECU is now
-                    // the source and we are the destination. A frame addressed
-                    // to this tester is the reply, even when the source byte is
-                    // not the ECU we asked. Discarding that frame and waiting
-                    // for an exact source match is how a live gateway turns into
-                    // a probe timeout.
-                    if let Some((src, dst)) = frame.addresses {
-                        if src != target && dst != self.tester {
+                    // On the response the addresses are swapped: the ECU is the
+                    // source and this tester the destination. Only an exact
+                    // match is the answer. Accepting any frame addressed to the
+                    // tester once let a late "flash mode set" reply from the
+                    // body module be read as a rear-module answer.
+                    match frame.addresses {
+                        Some((src, dst)) if src == target && dst == self.tester => {
+                            return Ok(frame.payload);
+                        }
+                        other => {
                             tracing::warn!(
+                                target: "wire",
                                 expected = format!("0x{target:02X}"),
-                                actual = format!("0x{src:02X}"),
-                                "discarding response from unexpected ECU"
+                                addresses = ?other,
+                                payload = %crate::policy::hex(&frame.payload),
+                                "discarding response from an ECU that was not asked"
                             );
                             continue;
                         }
-                        if src != target {
-                            tracing::warn!(
-                                expected = format!("0x{target:02X}"),
-                                actual = format!("0x{src:02X}"),
-                                "accepting diagnostic response addressed to this tester"
-                            );
-                        }
                     }
-                    return Ok(frame.payload);
                 }
                 other => {
                     tracing::debug!(control = ?other, "ignoring non-diagnostic frame");
@@ -534,5 +561,67 @@ mod tests {
         assert_eq!(decoded.control, ControlWord::VehicleIdent);
         assert_eq!(decoded.addresses, None);
         assert_eq!(decoded.payload, vin.to_vec());
+    }
+
+    /// Serves one HSFZ connection: for each request read, writes the given frames.
+    async fn fake_gateway(script: Vec<Vec<Frame>>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for replies in script {
+                let mut header = [0u8; 6];
+                stream.read_exact(&mut header).await.unwrap();
+                let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+                let mut body = vec![0u8; len as usize];
+                stream.read_exact(&mut body).await.unwrap();
+                for reply in replies {
+                    stream.write_all(&reply.encode()).await.unwrap();
+                }
+            }
+            // Hold the socket open until the client is done.
+            let mut rest = [0u8; 64];
+            let _ = stream.read(&mut rest).await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_reply_from_an_ecu_that_was_not_asked_is_discarded() {
+        // The body module answers a routine late while the rear module was
+        // asked. That stray reply must not become the rear module's answer.
+        let port = fake_gateway(vec![vec![
+            Frame::diagnostic(0x40, TESTER_ADDRESS, vec![0x71, 0x01, 0x0F, 0x0C]),
+            Frame::diagnostic(0x72, TESTER_ADDRESS, vec![0x7E, 0x00]),
+        ]])
+        .await;
+        let mut conn =
+            HsfzConnection::connect("127.0.0.1".parse().unwrap(), port, Duration::from_secs(2))
+                .await
+                .unwrap();
+        let reply = conn.request(0x72, &[0x3E, 0x00]).await.unwrap();
+        assert_eq!(reply, vec![0x7E, 0x00]);
+    }
+
+    #[tokio::test]
+    async fn a_late_reply_is_not_taken_as_the_next_answer() {
+        // The first request gets its answer plus a late extra reply. The second
+        // request must see its own answer, not the leftover.
+        let port = fake_gateway(vec![
+            vec![
+                Frame::diagnostic(0x40, TESTER_ADDRESS, vec![0x7E, 0x00]),
+                Frame::diagnostic(0x40, TESTER_ADDRESS, vec![0x71, 0x01, 0x0F, 0x0C]),
+            ],
+            vec![Frame::diagnostic(0x40, TESTER_ADDRESS, vec![0x50, 0x03])],
+        ])
+        .await;
+        let mut conn =
+            HsfzConnection::connect("127.0.0.1".parse().unwrap(), port, Duration::from_secs(2))
+                .await
+                .unwrap();
+        assert_eq!(conn.request(0x40, &[0x3E, 0x00]).await.unwrap(), vec![0x7E, 0x00]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(conn.request(0x40, &[0x10, 0x03]).await.unwrap(), vec![0x50, 0x03]);
     }
 }

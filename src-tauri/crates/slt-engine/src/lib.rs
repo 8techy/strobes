@@ -10,6 +10,9 @@ pub mod actuator;
 pub mod effect;
 pub mod supervisor;
 
+#[cfg(test)]
+mod regression;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +23,9 @@ use tokio::task::JoinHandle;
 pub use actuator::{Actuator, ActuatorError};
 pub use effect::{Effect, LampCommand, Step, Timing};
 pub use supervisor::{Preflight, SafetyError, SafetySupervisor};
+
+/// How long a lamp function stays lit when switched on by hand.
+const MANUAL_FUNCTION_MS: u64 = 1000;
 
 /// Engine failures.
 #[derive(Debug, thiserror::Error)]
@@ -75,7 +81,6 @@ pub struct EngineStatus {
     pub beat_sync: bool,
     /// Effective per-lamp dwell floor in milliseconds.
     pub min_dwell_ms: u64,
-    pub research_mode: bool,
 }
 
 /// Commands accepted by the engine task.
@@ -92,7 +97,6 @@ enum Command {
     ReleaseAll(oneshot::Sender<Result<()>>),
     Panic(oneshot::Sender<Result<()>>),
     Status(oneshot::Sender<EngineStatus>),
-    SetResearchMode(bool),
     SetSafetyCriticalConfirmed(bool),
     SetPreflight(Box<Preflight>),
 }
@@ -195,10 +199,6 @@ impl Engine {
 
     pub async fn set_beat_sync(&self, enabled: bool) -> Result<()> {
         self.send(Command::SetBeatSync(enabled)).await
-    }
-
-    pub async fn set_research_mode(&self, enabled: bool) -> Result<()> {
-        self.send(Command::SetResearchMode(enabled)).await
     }
 
     pub async fn set_safety_critical_confirmed(&self, confirmed: bool) -> Result<()> {
@@ -364,7 +364,6 @@ impl Runner {
                     self.bpm = None;
                 }
             }
-            Command::SetResearchMode(enabled) => self.supervisor.set_research_mode(enabled),
             Command::SetSafetyCriticalConfirmed(confirmed) => {
                 self.supervisor.set_safety_critical_confirmed(confirmed)
             }
@@ -388,7 +387,6 @@ impl Runner {
             bpm: self.bpm,
             beat_sync: self.beat_sync,
             min_dwell_ms: self.supervisor.min_dwell().as_millis() as u64,
-            research_mode: self.supervisor.research_mode(),
         }
     }
 
@@ -422,11 +420,6 @@ impl Runner {
         if self.playback.is_some() {
             let _ = self.release_all().await;
         }
-
-        // Lamp control is rejected in the default session. Open the one the
-        // catalog asks for, then keep it alive or the module drops every output
-        // after about five seconds.
-        self.actuator.ensure_session().await?;
 
         let effect_id = effect.id.clone();
         self.playback = Some(Playback::new(effect));
@@ -481,6 +474,7 @@ impl Runner {
             return Ok(());
         };
         let commands = step.commands.clone();
+        let duration_ms = step.duration_ms;
         let effect_id = playback.effect.id.clone();
         let index = playback.step_index;
 
@@ -490,7 +484,9 @@ impl Runner {
             if let Some(remaining) = self.supervisor.dwell_remaining(command.lamp) {
                 tokio::time::sleep(remaining).await;
             }
-            self.actuator.set_lamp(command.lamp, command.level).await?;
+            self.actuator
+                .set_lamp(command.lamp, command.level, duration_ms)
+                .await?;
             self.supervisor.record_change(command.lamp, command.level);
         }
 
@@ -512,7 +508,6 @@ impl Runner {
         self.pending_beat = false;
 
         let result = self.release_all().await;
-        self.actuator.stop_keepalive();
         self.emit(EngineEvent::Stopped {
             effect_id,
             reason: reason.to_string(),
@@ -529,8 +524,7 @@ impl Runner {
         tracing::warn!("panic stop requested");
         self.playback = None;
         self.pending_beat = false;
-        let result = self.actuator.release_all().await;
-        self.actuator.stop_keepalive();
+        let result = self.actuator.panic_release().await;
         self.supervisor.record_release_all();
         self.emit(EngineEvent::Released { lamps: Vec::new() });
         result.map_err(Into::into)
@@ -542,26 +536,28 @@ impl Runner {
                 "stop the running effect before setting lamps by hand".into(),
             ));
         }
+        self.supervisor
+            .authorize_lamp(lamp, self.actuator.catalog_verified())?;
         if self.supervisor.degraded_lamp_ids().contains(&lamp) {
             return Err(EngineError::InvalidEffect(format!(
                 "the car has recorded faults for lamp 0x{lamp:02X}; Strobes will not drive it"
             )));
         }
         self.supervisor.check_dwell(lamp)?;
-        self.actuator.ensure_session().await?;
-        self.actuator.set_lamp(lamp, level).await?;
+        self.actuator.set_lamp(lamp, level, MANUAL_FUNCTION_MS).await?;
         self.supervisor.record_change(lamp, level);
         Ok(())
     }
 
+    /// Hands back whatever the actuator has taken over. A no-op when nothing
+    /// is held, so it never touches a module this session did not use.
     async fn release_all(&mut self) -> Result<()> {
         let held = self.supervisor.held_lamps();
-        if held.is_empty() {
-            return Ok(());
-        }
         let result = self.actuator.release_all().await;
         self.supervisor.record_release_all();
-        self.emit(EngineEvent::Released { lamps: held });
+        if !held.is_empty() {
+            self.emit(EngineEvent::Released { lamps: held });
+        }
         result.map_err(Into::into)
     }
 
