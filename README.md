@@ -10,17 +10,6 @@ HSFZ and DoIP BMW protocols</br>
 <img width="639" height="339" alt="image" src="https://github.com/user-attachments/assets/2a246599-c1f1-462b-b035-a065650d5114" />
 
 
-## Supported cars
-|---|---|
-| F-series, HSFZ | Front outputs, FEM lamp functions, decorative rear outputs |
-| G-series, DoIP | Read-only: connect, identify, read fault codes. No lamp control |
-| Simulator | Everything, against a simulated car |
-
-## Log
-
-Every request, reply and blocked request is logged to
-`%LOCALAPPDATA%\com.strobes.app\logs\wire.log`
-
 ## Getting started
 
 ### Requirements
